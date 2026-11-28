@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>لوحة متابعة بوت التداول</title>
+  <style>
+    body { font-family: sans-serif; background: #0f172a; color: #f8fafc; padding: 20px; }
+    .card { background: #1e293b; border-radius: 10px; padding: 16px; margin-bottom: 12px; }
+    .profit { color: #22c55e; font-weight: bold; }
+    .loss { color: #ef4444; font-weight: bold; }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+    th, td { padding: 10px; border-bottom: 1px solid #334155; text-align: right; }
+  </style>
+</head>
+<body>
+  <h2>حالة بوت العقود الآجلة (Mistral)</h2>
+  <div class="card" id="summary">جاري التحميل...</div>
+  <div class="card">
+    <h3>العملات المشتراة / الصفقات المفتوحة</h3>
+    <table>
+      <thead>
+        <tr>
+          <th>العملة</th>
+          <th>الاتجاه</th>
+          <th>سعر الدخول</th>
+          <th>السعر الحالي</th>
+          <th>نسبة الربح / الخسارة</th>
+        </tr>
+      </thead>
+      <tbody id="positions-body"></tbody>
+    </table>
+  </div>
+
+  <script>
+    async function refreshUI() {
+      const res = await fetch('/api/status');
+      const data = await res.json();
+
+      const dec = data.lastDecision
+        ? `${data.lastDecision.action} (${data.lastDecision.symbol || '-'}) — ${data.lastDecision.reason}`
+        : 'بانتظار أول تحليل...';
+
+      document.getElementById('summary').innerHTML = `
+        <div><strong>آخر قرار لـ Mistral:</strong> ${dec}</div>
+        <div><strong>آخر تحديث:</strong> ${new Date(data.lastUpdate).toLocaleTimeString('ar')}</div>
+      `;
+
+      const tbody = document.getElementById('positions-body');
+      if (!data.positions || data.positions.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5">لا توجد صفقات مفتوحة حالياً</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = data.positions.map(p => {
+        const pnl = Number(p.pnlPercent || 0);
+        const cls = pnl >= 0 ? 'profit' : 'loss';
+        return `
+          <tr>
+            <td>${p.symbol}</td>
+            <td>${p.side}</td>
+            <td>${p.entryPrice}</td>
+            <td>${p.markPrice}</td>
+            <td class="${cls}">${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}%</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    refreshUI();
+    setInterval(refreshUI, 5000);
+  </script>
+</body>
+</html>
