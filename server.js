@@ -6,25 +6,27 @@ require('dotenv').config();
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// مفاتيح الذكاء الاصطناعي (تُحقن من GitHub Secrets عبر GitHub Actions أو تُضبط في البيئة)
+// مفاتيح الذكاء الاصطناعي
 const MISTRAL_API_KEY = process.env.MISTRAL_API_KEY;
 const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
-const GROQ_API_KEY = process.env.GROQ_API_KEY;
+const GROQ_API_KEY = process.env.GROQ_API_KEY || process.env.AI_API_KEY;
 
 // أسماء النماذج لكل مزود
 const MISTRAL_MODEL = process.env.MISTRAL_MODEL || 'mistral-small-latest';
-const OPENROUTER_MODEL =
-  process.env.OPENROUTER_MODEL || 'mistralai/mistral-small-24b-instruct';
-const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+const OPENROUTER_MODEL = process.env.OPENROUTER_MODEL || 'openrouter/free';
+const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.1-8b-instant';
 
-// مفاتيح BingX (تُحفظ في Render فقط)
+// مفاتيح BingX (تُحفظ في Render)
 const BINGX_API_KEY = process.env.BINGX_API_KEY;
 const BINGX_API_SECRET = process.env.BINGX_API_SECRET;
 const BINGX_ENV = (process.env.BINGX_ENV || 'demo').toLowerCase();
 
-// إعدادات التداول
+// إعدادات التداول ونطاق الرافعة المالية (من 5 إلى 20)
 const SYMBOL = process.env.SYMBOL || 'BTC-USDT';
-const LEVERAGE = Number(process.env.LEVERAGE || 3);
+const MIN_LEVERAGE = Number(process.env.MIN_LEVERAGE || 5);
+const MAX_LEVERAGE = Number(process.env.MAX_LEVERAGE || 20);
+const DEFAULT_LEVERAGE = Number(process.env.LEVERAGE || 5);
+
 const SAFETY_BUFFER = Number(process.env.SAFETY_BUFFER || 0.03);
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 180_000);
 const EMERGENCY_STOP_PNL = Number(process.env.EMERGENCY_STOP_PNL || -15);
@@ -57,7 +59,9 @@ const cooldownUntil = {
 let botState = {
   env: BINGX_ENV,
   symbol: SYMBOL,
-  leverage: LEVERAGE,
+  leverage: DEFAULT_LEVERAGE,
+  minLeverage: MIN_LEVERAGE,
+  maxLeverage: MAX_LEVERAGE,
   lastUpdate: new Date().toISOString(),
   availableBalance: 0,
   markPrice: 0,
@@ -65,6 +69,16 @@ let botState = {
   lastError: null,
   positions: []
 };
+
+// تقييد الرافعة التي يختارها الذكاء الاصطناعي ضمن النطاق [5, 20]
+function clampLeverage(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) {
+    return Math.min(MAX_LEVERAGE, Math.max(MIN_LEVERAGE, DEFAULT_LEVERAGE));
+  }
+  const rounded = Math.round(num);
+  return Math.min(MAX_LEVERAGE, Math.max(MIN_LEVERAGE, rounded));
+}
 
 function signBingXParams(params = {}) {
   const cleanParams = Object.entries(params)
@@ -187,7 +201,8 @@ async function getOpenPositions(symbol, currentMarkPrice) {
         entryPrice,
         markPrice,
         unrealizedPnl,
-        pnlPercent
+        pnlPercent,
+        leverage: Number(p.leverage || 0)
       };
     });
 }
@@ -234,11 +249,31 @@ function parseDecisionJson(rawContent) {
 
   return {
     action,
+    leverage: clampLeverage(parsed.leverage),
     reason: parsed.reason || 'بدون سبب مذكور'
   };
 }
 
-// دالة موحدة لاستدعاء أي مزود متوافق مع OpenAI Chat Completions
+// جلب أول موديل نصي متاح في حساب المزود تلقائياً عند خطأ اسم الموديل (400/404)
+async function fetchFirstAvailableModel(baseUrl, apiKey) {
+  const modelsUrl = baseUrl.replace('/chat/completions', '/models');
+  const res = await fetch(modelsUrl, {
+    headers: { Authorization: `Bearer ${apiKey}` }
+  });
+  if (!res.ok) return null;
+  const json = await res.json();
+  const list = Array.isArray(json.data) ? json.data : [];
+  const valid = list.find(
+    (m) =>
+      m.id &&
+      !m.id.includes('whisper') &&
+      !m.id.includes('embed') &&
+      !m.id.includes('tts') &&
+      !m.id.includes('vision')
+  );
+  return valid ? valid.id : null;
+}
+
 async function callOpenAICompatibleProvider({
   id,
   label,
@@ -259,28 +294,44 @@ async function callOpenAICompatibleProvider({
     throw new Error(`${label} في فترة انتظار (${remSec} ثانية)`);
   }
 
-  const body = {
-    model,
-    temperature: 0.2,
-    max_tokens: 120,
-    messages: [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userContent }
-    ]
+  const attemptRequest = async (targetModel) => {
+    const body = {
+      model: targetModel,
+      temperature: 0.3,
+      max_tokens: 130,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userContent }
+      ]
+    };
+
+    if (useJsonFormat) {
+      body.response_format = { type: 'json_object' };
+    }
+
+    return fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`
+      },
+      body: JSON.stringify(body)
+    });
   };
 
-  if (useJsonFormat) {
-    body.response_format = { type: 'json_object' };
-  }
+  let activeModel = model;
+  let response = await attemptRequest(activeModel);
 
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`
-    },
-    body: JSON.stringify(body)
-  });
+  if (response.status === 400 || response.status === 404) {
+    const fallbackModel = await fetchFirstAvailableModel(url, apiKey);
+    if (fallbackModel && fallbackModel !== activeModel) {
+      console.log(
+        `[${label}] الموديل ${activeModel} غير متاح، تم التبديل تلقائياً إلى: ${fallbackModel}`
+      );
+      activeModel = fallbackModel;
+      response = await attemptRequest(activeModel);
+    }
+  }
 
   if (response.status === 429) {
     const retryAfterHeader = Number(response.headers.get('retry-after'));
@@ -309,8 +360,7 @@ async function callOpenAICompatibleProvider({
 
 // سلسلة التبديل التلقائي: 1) Mistral -> 2) OpenRouter -> 3) Groq
 async function askAIWithTripleFallback(payload) {
-  const systemPrompt =
-    'محلل عقود آجلة. أرجع JSON فقط دون أي نص إضافي: {"action":"BUY|SELL|CLOSE|HOLD","reason":"سبب مختصر"}';
+  const systemPrompt = `محلل عقود آجلة. اختر القرار والرافعة المالية (رقم صحيح من ${MIN_LEVERAGE} إلى ${MAX_LEVERAGE}) حسب حجم الرصيد المتاح وقوة حركة السوق ومزاجك التحليلي. أرجع JSON فقط دون أي نص إضافي: {"action":"BUY|SELL|CLOSE|HOLD","leverage":${MIN_LEVERAGE},"reason":"سبب مختصر"}`;
   const userContent = JSON.stringify(payload);
 
   const providers = [
@@ -360,7 +410,9 @@ async function askAIWithTripleFallback(payload) {
 
 async function executeDecision(decision, { availableBalance, markPrice, positions }) {
   const openPos = positions[0] || null;
+  const chosenLeverage = clampLeverage(decision.leverage);
 
+  // 1. خروج طارئ إذا هبطت نسبة الصفقة أسفل الحد المحدد
   if (openPos && openPos.pnlPercent <= EMERGENCY_STOP_PNL) {
     const closeSide = openPos.side === 'LONG' ? 'SELL' : 'BUY';
     await placeOrder({
@@ -372,15 +424,18 @@ async function executeDecision(decision, { availableBalance, markPrice, position
     });
     return {
       action: 'CLOSE',
+      leverage: openPos.leverage || chosenLeverage,
       reason: `خروج طارئ عند ${openPos.pnlPercent.toFixed(2)}%`,
       provider: decision.provider
     };
   }
 
+  // 2. قرار إغلاق الصفقة الحالية
   if (decision.action === 'CLOSE') {
     if (!openPos) {
       return {
         action: 'HOLD',
+        leverage: chosenLeverage,
         reason: 'لا توجد صفقة مفتوحة لإغلاقها',
         provider: decision.provider
       };
@@ -393,13 +448,18 @@ async function executeDecision(decision, { availableBalance, markPrice, position
       quantity: openPos.positionAmt,
       reduceOnly: true
     });
-    return decision;
+    return {
+      ...decision,
+      leverage: openPos.leverage || chosenLeverage
+    };
   }
 
+  // 3. قرار فتح صفقة جديدة بكامل الرصيد المتاح وبالرافعة التي حددها الذكاء الاصطناعي
   if (decision.action === 'BUY' || decision.action === 'SELL') {
     if (openPos) {
       return {
         action: 'HOLD',
+        leverage: openPos.leverage || chosenLeverage,
         reason: `صفقة ${openPos.side} مفتوحة بالفعل؛ انتظر CLOSE قبل فتح صفقة جديدة`,
         provider: decision.provider
       };
@@ -409,7 +469,7 @@ async function executeDecision(decision, { availableBalance, markPrice, position
     const orderSide = decision.action === 'BUY' ? 'BUY' : 'SELL';
     const qty = calculateFullCapitalQuantity(
       availableBalance,
-      LEVERAGE,
+      chosenLeverage,
       markPrice,
       SAFETY_BUFFER
     );
@@ -417,12 +477,13 @@ async function executeDecision(decision, { availableBalance, markPrice, position
     if (qty <= 0) {
       return {
         action: 'HOLD',
+        leverage: chosenLeverage,
         reason: 'الرصيد المتاح غير كافٍ لفتح صفقة',
         provider: decision.provider
       };
     }
 
-    await setLeverage(SYMBOL, positionSide, LEVERAGE);
+    await setLeverage(SYMBOL, positionSide, chosenLeverage);
     await placeOrder({
       symbol: SYMBOL,
       side: orderSide,
@@ -430,10 +491,16 @@ async function executeDecision(decision, { availableBalance, markPrice, position
       quantity: qty
     });
 
-    return decision;
+    return {
+      ...decision,
+      leverage: chosenLeverage
+    };
   }
 
-  return decision;
+  return {
+    ...decision,
+    leverage: chosenLeverage
+  };
 }
 
 async function runBotCycle() {
@@ -454,10 +521,11 @@ async function runBotCycle() {
       sym: SYMBOL,
       px: markPrice,
       bal: Number(availableBalance.toFixed(2)),
-      lev: LEVERAGE,
+      levRange: `${MIN_LEVERAGE}-${MAX_LEVERAGE}`,
       pos: positions.map((p) => ({
         side: p.side,
         entry: p.entryPrice,
+        lev: p.leverage,
         pnlPct: Number(p.pnlPercent.toFixed(2))
       })),
       k: compactCandles
@@ -475,7 +543,9 @@ async function runBotCycle() {
     botState = {
       env: BINGX_ENV,
       symbol: SYMBOL,
-      leverage: LEVERAGE,
+      leverage: finalDecision.leverage,
+      minLeverage: MIN_LEVERAGE,
+      maxLeverage: MAX_LEVERAGE,
       lastUpdate: new Date().toISOString(),
       availableBalance: updatedBalance,
       markPrice,
@@ -485,7 +555,7 @@ async function runBotCycle() {
     };
 
     console.log(
-      `[${new Date().toISOString()}] المزود: ${finalDecision.provider} | السعر: ${markPrice} | القرار: ${finalDecision.action} | الصفقات: ${positions.length}`
+      `[${new Date().toISOString()}] المزود: ${finalDecision.provider} | السعر: ${markPrice} | القرار: ${finalDecision.action} | الرافعة: ${finalDecision.leverage}x | الصفقات: ${positions.length}`
     );
   } catch (err) {
     console.error('خطأ في دورة البوت:', err.message);
@@ -501,7 +571,9 @@ app.get('/api/status', (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`الخادم يعمل على المنفذ ${PORT} في وضع (${BINGX_ENV}) للزوج ${SYMBOL}`);
+  console.log(
+    `الخادم يعمل على المنفذ ${PORT} في وضع (${BINGX_ENV}) للزوج ${SYMBOL} | نطاق الرافعة: ${MIN_LEVERAGE}x-${MAX_LEVERAGE}x`
+  );
   runBotCycle();
   setInterval(runBotCycle, INTERVAL_MS);
 });
