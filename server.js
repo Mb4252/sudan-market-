@@ -6,22 +6,29 @@ require('dotenv').config();
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// مفاتيح الذكاء الاصطناعي (تُحقن من GitHub Secrets عبر GitHub Actions أو تُضبط في البيئة)
 const MISTRAL_API_KEY = process.env.MISTRAL_API_KEY;
 const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
-const OPENROUTER_MODEL =
-  process.env.OPENROUTER_MODEL || 'mistralai/mistral-small-latest';
+const GROQ_API_KEY = process.env.GROQ_API_KEY;
 
+// أسماء النماذج لكل مزود
+const MISTRAL_MODEL = process.env.MISTRAL_MODEL || 'mistral-small-latest';
+const OPENROUTER_MODEL =
+  process.env.OPENROUTER_MODEL || 'mistralai/mistral-small-24b-instruct';
+const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+
+// مفاتيح BingX (تُحفظ في Render فقط)
 const BINGX_API_KEY = process.env.BINGX_API_KEY;
 const BINGX_API_SECRET = process.env.BINGX_API_SECRET;
 const BINGX_ENV = (process.env.BINGX_ENV || 'demo').toLowerCase();
 
-// إعدادات التداول والتحكم
+// إعدادات التداول
 const SYMBOL = process.env.SYMBOL || 'BTC-USDT';
 const LEVERAGE = Number(process.env.LEVERAGE || 3);
 const SAFETY_BUFFER = Number(process.env.SAFETY_BUFFER || 0.03);
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 180_000);
 const EMERGENCY_STOP_PNL = Number(process.env.EMERGENCY_STOP_PNL || -15);
-const RATE_LIMIT_BACKOFF_MS = Number(process.env.RATE_LIMIT_BACKOFF_MS || 90_000);
+const RATE_LIMIT_BACKOFF_MS = Number(process.env.RATE_LIMIT_BACKOFF_MS || 120_000);
 
 const BINGX_BASE_URL =
   BINGX_ENV === 'live'
@@ -29,19 +36,24 @@ const BINGX_BASE_URL =
     : 'https://open-api-vst.bingx.com';
 
 if (!BINGX_API_KEY || !BINGX_API_SECRET) {
-  console.error('خطأ: يجب ضبط BINGX_API_KEY و BINGX_API_SECRET في متغيرات البيئة.');
+  console.error('خطأ: يجب ضبط BINGX_API_KEY و BINGX_API_SECRET في متغيرات Render.');
   process.exit(1);
 }
 
-if (!MISTRAL_API_KEY && !OPENROUTER_API_KEY) {
-  console.error('خطأ: يجب ضبط MISTRAL_API_KEY أو OPENROUTER_API_KEY في متغيرات البيئة.');
+if (!MISTRAL_API_KEY && !OPENROUTER_API_KEY && !GROQ_API_KEY) {
+  console.error(
+    'خطأ: يجب توفر واحد على الأقل من MISTRAL_API_KEY أو OPENROUTER_API_KEY أو GROQ_API_KEY.'
+  );
   process.exit(1);
 }
 
-// وقت انتهاء فترة الانتظار الإجباري عند تجاوز حد Mistral (429)
-let mistralCooldownUntil = 0;
+// مؤقتات التهدئة لكل مزود عند ظهور خطأ 429
+const cooldownUntil = {
+  mistral: 0,
+  openrouter: 0,
+  groq: 0
+};
 
-// حالة البوت المعروضة للواجهة عبر /api/status
 let botState = {
   env: BINGX_ENV,
   symbol: SYMBOL,
@@ -54,7 +66,6 @@ let botState = {
   positions: []
 };
 
-// بناء سلسلة الاستعلام وتوقيع HMAC-SHA256 لـ BingX
 function signBingXParams(params = {}) {
   const cleanParams = Object.entries(params)
     .filter(([, v]) => v !== undefined && v !== null && v !== '')
@@ -75,10 +86,8 @@ function signBingXParams(params = {}) {
   };
 }
 
-// استدعاء عام أو موقّع لواجهة BingX العقود الآجلة (Swap V2)
 async function bingxRequest(method, endpoint, params = {}, signed = true) {
   const requestParams = { ...params };
-
   if (signed) {
     requestParams.timestamp = Date.now();
     requestParams.recvWindow = 5000;
@@ -93,13 +102,8 @@ async function bingxRequest(method, endpoint, params = {}, signed = true) {
       };
 
   const url = `${BINGX_BASE_URL}${endpoint}${queryString ? `?${queryString}` : ''}`;
-
-  const headers = {
-    'Content-Type': 'application/json'
-  };
-  if (signed) {
-    headers['X-BX-APIKEY'] = BINGX_API_KEY;
-  }
+  const headers = { 'Content-Type': 'application/json' };
+  if (signed) headers['X-BX-APIKEY'] = BINGX_API_KEY;
 
   const res = await fetch(url, { method, headers });
   const text = await res.text();
@@ -120,7 +124,6 @@ async function bingxRequest(method, endpoint, params = {}, signed = true) {
   return json.data ?? json;
 }
 
-// جلب آخر الشموع والسعر الحالي
 async function getMarketCandles(symbol, interval = '5m', limit = 6) {
   const data = await bingxRequest(
     'GET',
@@ -145,22 +148,15 @@ async function getMarketCandles(symbol, interval = '5m', limit = 6) {
   return { candles, markPrice };
 }
 
-// جلب الرصيد المتاح في حساب العقود الآجلة
 async function getAvailableBalance() {
   const data = await bingxRequest('GET', '/openApi/swap/v2/user/balance', {});
   const bal = data?.balance || data;
-
   const available = Number(
-    bal?.availableMargin ??
-      bal?.availableBalance ??
-      bal?.balance ??
-      0
+    bal?.availableMargin ?? bal?.availableBalance ?? bal?.balance ?? 0
   );
-
   return Number.isFinite(available) ? available : 0;
 }
 
-// جلب الصفقات المفتوحة وحساب نسبة الربح أو الخسارة
 async function getOpenPositions(symbol, currentMarkPrice) {
   const data = await bingxRequest('GET', '/openApi/swap/v2/user/positions', { symbol });
   const rawList = Array.isArray(data) ? data : [];
@@ -196,7 +192,6 @@ async function getOpenPositions(symbol, currentMarkPrice) {
     });
 }
 
-// ضبط الرافعة المالية للزوج
 async function setLeverage(symbol, side, leverage) {
   try {
     await bingxRequest('POST', '/openApi/swap/v2/trade/leverage', {
@@ -209,7 +204,6 @@ async function setLeverage(symbol, side, leverage) {
   }
 }
 
-// إرسال أمر فتح أو إغلاق صفقة سوقية في BingX
 async function placeOrder({ symbol, side, positionSide, quantity, reduceOnly = false }) {
   const params = {
     symbol,
@@ -218,15 +212,11 @@ async function placeOrder({ symbol, side, positionSide, quantity, reduceOnly = f
     type: 'MARKET',
     quantity: Number(quantity.toFixed(4))
   };
-
-  if (reduceOnly) {
-    params.reduceOnly = 'true';
-  }
+  if (reduceOnly) params.reduceOnly = 'true';
 
   return bingxRequest('POST', '/openApi/swap/v2/trade/order', params);
 }
 
-// حساب الكمية بناءً على كامل الرصيد المتاح (بعد خصم هامش أمان بسيط)
 function calculateFullCapitalQuantity(availableBalance, leverage, price, safetyBuffer) {
   if (availableBalance <= 0 || price <= 0) return 0;
   const usableMargin = availableBalance * (1 - safetyBuffer);
@@ -234,7 +224,6 @@ function calculateFullCapitalQuantity(availableBalance, leverage, price, safetyB
   return positionValueUSDT / price;
 }
 
-// استخراج JSON بأمان من رد النموذج
 function parseDecisionJson(rawContent) {
   const cleanJson = String(rawContent || '{}')
     .replace(/```json|```/gi, '')
@@ -249,115 +238,129 @@ function parseDecisionJson(rawContent) {
   };
 }
 
-// استدعاء Mistral أولاً، وعند التعذر التوجه تلقائياً إلى OpenRouter
-async function askAIWithFallback(payload) {
-  const systemPrompt =
-    'محلل عقود آجلة. أرجع JSON فقط: {"action":"BUY|SELL|CLOSE|HOLD","reason":"سبب مختصر"}';
-  const userContent = JSON.stringify(payload);
+// دالة موحدة لاستدعاء أي مزود متوافق مع OpenAI Chat Completions
+async function callOpenAICompatibleProvider({
+  id,
+  label,
+  url,
+  apiKey,
+  model,
+  systemPrompt,
+  userContent,
+  useJsonFormat = false
+}) {
+  if (!apiKey) {
+    throw new Error(`مفتاح ${label} غير مضبوط`);
+  }
+
   const now = Date.now();
-  let mistralFailureMsg = null;
-
-  // 1. محاولة Mistral إذا كان المفتاح متاحاً ولم نكن داخل فترة التهدئة من 429
-  if (MISTRAL_API_KEY && now >= mistralCooldownUntil) {
-    try {
-      const response = await fetch('https://api.mistral.ai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${MISTRAL_API_KEY}`
-        },
-        body: JSON.stringify({
-          model: 'mistral-small-latest',
-          temperature: 0.2,
-          max_tokens: 120,
-          response_format: { type: 'json_object' },
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userContent }
-          ]
-        })
-      });
-
-      if (response.status === 429) {
-        const retryAfterHeader = Number(response.headers.get('retry-after'));
-        const waitMs =
-          Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
-            ? retryAfterHeader * 1000
-            : RATE_LIMIT_BACKOFF_MS;
-        mistralCooldownUntil = Date.now() + waitMs;
-        throw new Error(`Mistral 429 rate limit (انتظار ${Math.ceil(waitMs / 1000)} ثانية)`);
-      }
-
-      if (!response.ok) {
-        const errText = await response.text();
-        throw new Error(`Mistral error ${response.status}: ${errText}`);
-      }
-
-      const data = await response.json();
-      const parsed = parseDecisionJson(data?.choices?.[0]?.message?.content);
-
-      return {
-        ...parsed,
-        reason: `[Mistral] ${parsed.reason}`,
-        provider: 'mistral'
-      };
-    } catch (err) {
-      mistralFailureMsg = err.message;
-      console.warn('تعذر Mistral، جاري التحويل إلى OpenRouter:', err.message);
-    }
-  } else if (MISTRAL_API_KEY && now < mistralCooldownUntil) {
-    const remSec = Math.ceil((mistralCooldownUntil - now) / 1000);
-    mistralFailureMsg = `Mistral في فترة انتظار (${remSec} ثانية)`;
+  if (now < cooldownUntil[id]) {
+    const remSec = Math.ceil((cooldownUntil[id] - now) / 1000);
+    throw new Error(`${label} في فترة انتظار (${remSec} ثانية)`);
   }
 
-  // 2. التوجه إلى الذكاء البديل عبر OpenRouter
-  if (!OPENROUTER_API_KEY) {
-    throw new Error(
-      mistralFailureMsg
-        ? `${mistralFailureMsg} ولا يوجد OPENROUTER_API_KEY بديل`
-        : 'لا يوجد مزود ذكاء اصطناعي متاح'
-    );
+  const body = {
+    model,
+    temperature: 0.2,
+    max_tokens: 120,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userContent }
+    ]
+  };
+
+  if (useJsonFormat) {
+    body.response_format = { type: 'json_object' };
   }
 
-  const orResponse = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+  const response = await fetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${OPENROUTER_API_KEY}`
+      Authorization: `Bearer ${apiKey}`
     },
-    body: JSON.stringify({
-      model: OPENROUTER_MODEL,
-      temperature: 0.2,
-      max_tokens: 120,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userContent }
-      ]
-    })
+    body: JSON.stringify(body)
   });
 
-  if (!orResponse.ok) {
-    const errText = await orResponse.text();
-    throw new Error(
-      `تعذر Mistral (${mistralFailureMsg || 'غير مفعّل'}) وفشل OpenRouter (${orResponse.status}): ${errText}`
-    );
+  if (response.status === 429) {
+    const retryAfterHeader = Number(response.headers.get('retry-after'));
+    const waitMs =
+      Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
+        ? retryAfterHeader * 1000
+        : RATE_LIMIT_BACKOFF_MS;
+    cooldownUntil[id] = Date.now() + waitMs;
+    throw new Error(`${label} 429 rate limit (انتظار ${Math.ceil(waitMs / 1000)} ثانية)`);
   }
 
-  const orData = await orResponse.json();
-  const parsed = parseDecisionJson(orData?.choices?.[0]?.message?.content);
+  if (!response.ok) {
+    const errText = await response.text();
+    throw new Error(`${label} error (${response.status}): ${errText}`);
+  }
+
+  const data = await response.json();
+  const parsed = parseDecisionJson(data?.choices?.[0]?.message?.content);
 
   return {
     ...parsed,
-    reason: `[OpenRouter:${OPENROUTER_MODEL}] ${parsed.reason}`,
-    provider: 'openrouter'
+    reason: `[${label}] ${parsed.reason}`,
+    provider: id
   };
 }
 
-// تنفيذ القرار الفعلي مع BingX
+// سلسلة التبديل التلقائي: 1) Mistral -> 2) OpenRouter -> 3) Groq
+async function askAIWithTripleFallback(payload) {
+  const systemPrompt =
+    'محلل عقود آجلة. أرجع JSON فقط دون أي نص إضافي: {"action":"BUY|SELL|CLOSE|HOLD","reason":"سبب مختصر"}';
+  const userContent = JSON.stringify(payload);
+
+  const providers = [
+    {
+      id: 'mistral',
+      label: 'Mistral',
+      url: 'https://api.mistral.ai/v1/chat/completions',
+      apiKey: MISTRAL_API_KEY,
+      model: MISTRAL_MODEL,
+      useJsonFormat: true
+    },
+    {
+      id: 'openrouter',
+      label: 'OpenRouter',
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      apiKey: OPENROUTER_API_KEY,
+      model: OPENROUTER_MODEL,
+      useJsonFormat: false
+    },
+    {
+      id: 'groq',
+      label: 'Groq',
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+      apiKey: GROQ_API_KEY,
+      model: GROQ_MODEL,
+      useJsonFormat: true
+    }
+  ];
+
+  const errors = [];
+
+  for (const p of providers) {
+    try {
+      return await callOpenAICompatibleProvider({
+        ...p,
+        systemPrompt,
+        userContent
+      });
+    } catch (err) {
+      errors.push(err.message);
+      console.warn(`تعذر ${p.label}، جاري الانتقال للمزود التالي:`, err.message);
+    }
+  }
+
+  throw new Error(`تعذرت جميع مزودات الذكاء الاصطناعي الثلاثة: ${errors.join(' | ')}`);
+}
+
 async function executeDecision(decision, { availableBalance, markPrice, positions }) {
   const openPos = positions[0] || null;
 
-  // 1. خروج طارئ إذا هبطت نسبة الصفقة أسفل الحد المحدد
   if (openPos && openPos.pnlPercent <= EMERGENCY_STOP_PNL) {
     const closeSide = openPos.side === 'LONG' ? 'SELL' : 'BUY';
     await placeOrder({
@@ -374,7 +377,6 @@ async function executeDecision(decision, { availableBalance, markPrice, position
     };
   }
 
-  // 2. قرار إغلاق الصفقة الحالية
   if (decision.action === 'CLOSE') {
     if (!openPos) {
       return {
@@ -394,7 +396,6 @@ async function executeDecision(decision, { availableBalance, markPrice, position
     return decision;
   }
 
-  // 3. قرار فتح صفقة جديدة بكامل الرصيد المتاح
   if (decision.action === 'BUY' || decision.action === 'SELL') {
     if (openPos) {
       return {
@@ -435,7 +436,6 @@ async function executeDecision(decision, { availableBalance, markPrice, position
   return decision;
 }
 
-// دورة عمل البوت الكاملة
 async function runBotCycle() {
   try {
     const { candles, markPrice } = await getMarketCandles(SYMBOL, '5m', 6);
@@ -450,7 +450,7 @@ async function runBotCycle() {
       v: c.volume
     }));
 
-    const aiDecision = await askAIWithFallback({
+    const aiDecision = await askAIWithTripleFallback({
       sym: SYMBOL,
       px: markPrice,
       bal: Number(availableBalance.toFixed(2)),
