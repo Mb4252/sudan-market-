@@ -7,6 +7,10 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 const MISTRAL_API_KEY = process.env.MISTRAL_API_KEY;
+const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
+const OPENROUTER_MODEL =
+  process.env.OPENROUTER_MODEL || 'mistralai/mistral-small-latest';
+
 const BINGX_API_KEY = process.env.BINGX_API_KEY;
 const BINGX_API_SECRET = process.env.BINGX_API_SECRET;
 const BINGX_ENV = (process.env.BINGX_ENV || 'demo').toLowerCase();
@@ -15,10 +19,8 @@ const BINGX_ENV = (process.env.BINGX_ENV || 'demo').toLowerCase();
 const SYMBOL = process.env.SYMBOL || 'BTC-USDT';
 const LEVERAGE = Number(process.env.LEVERAGE || 3);
 const SAFETY_BUFFER = Number(process.env.SAFETY_BUFFER || 0.03);
-// يُنصح بـ 180000 (3 دقائق) أو أكثر لتفادي حدود Rate Limit
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 180_000);
 const EMERGENCY_STOP_PNL = Number(process.env.EMERGENCY_STOP_PNL || -15);
-// مدة الانتظار الإضافية عند خطأ 429 من Mistral (بالمللي ثانية)
 const RATE_LIMIT_BACKOFF_MS = Number(process.env.RATE_LIMIT_BACKOFF_MS || 90_000);
 
 const BINGX_BASE_URL =
@@ -26,10 +28,13 @@ const BINGX_BASE_URL =
     ? 'https://open-api.bingx.com'
     : 'https://open-api-vst.bingx.com';
 
-if (!MISTRAL_API_KEY || !BINGX_API_KEY || !BINGX_API_SECRET) {
-  console.error(
-    'خطأ: يجب ضبط MISTRAL_API_KEY و BINGX_API_KEY و BINGX_API_SECRET في متغيرات البيئة.'
-  );
+if (!BINGX_API_KEY || !BINGX_API_SECRET) {
+  console.error('خطأ: يجب ضبط BINGX_API_KEY و BINGX_API_SECRET في متغيرات البيئة.');
+  process.exit(1);
+}
+
+if (!MISTRAL_API_KEY && !OPENROUTER_API_KEY) {
+  console.error('خطأ: يجب ضبط MISTRAL_API_KEY أو OPENROUTER_API_KEY في متغيرات البيئة.');
   process.exit(1);
 }
 
@@ -116,7 +121,7 @@ async function bingxRequest(method, endpoint, params = {}, signed = true) {
 }
 
 // جلب آخر الشموع والسعر الحالي
-async function getMarketCandles(symbol, interval = '5m', limit = 10) {
+async function getMarketCandles(symbol, interval = '5m', limit = 6) {
   const data = await bingxRequest(
     'GET',
     '/openApi/swap/v2/quote/klines',
@@ -229,73 +234,122 @@ function calculateFullCapitalQuantity(availableBalance, leverage, price, safetyB
   return positionValueUSDT / price;
 }
 
-// استدعاء Mistral AI مع انتظار تلقائي عند خطأ 429 وتقليل البيانات
-async function askMistral(payload) {
-  const now = Date.now();
-  if (now < mistralCooldownUntil) {
-    const remainingSec = Math.ceil((mistralCooldownUntil - now) / 1000);
-    return {
-      action: 'HOLD',
-      reason: `انتظار تلقائي بسبب حد طلبات Mistral (429) — متبقي ${remainingSec} ثانية`,
-      skippedByCooldown: true
-    };
-  }
-
-  const response = await fetch('https://api.mistral.ai/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${MISTRAL_API_KEY}`
-    },
-    body: JSON.stringify({
-      model: 'mistral-small-latest',
-      temperature: 0.2,
-      max_tokens: 120,
-      response_format: { type: 'json_object' },
-      messages: [
-        {
-          role: 'system',
-          content:
-            'محلل عقود آجلة. أرجع JSON فقط: {"action":"BUY|SELL|CLOSE|HOLD","reason":"سبب مختصر"}'
-        },
-        {
-          role: 'user',
-          content: JSON.stringify(payload)
-        }
-      ]
-    })
-  });
-
-  if (response.status === 429) {
-    const retryAfterHeader = Number(response.headers.get('retry-after'));
-    const waitMs =
-      Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
-        ? retryAfterHeader * 1000
-        : RATE_LIMIT_BACKOFF_MS;
-
-    mistralCooldownUntil = Date.now() + waitMs;
-    const waitSec = Math.ceil(waitMs / 1000);
-    throw new Error(
-      `خطأ من Mistral API (429): تجاوز الحد؛ تم تفعيل انتظار تلقائي لمدة ${waitSec} ثانية`
-    );
-  }
-
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`خطأ من Mistral API (${response.status}): ${errText}`);
-  }
-
-  const data = await response.json();
-  const content = data?.choices?.[0]?.message?.content;
-  const parsed = JSON.parse(content);
-
+// استخراج JSON بأمان من رد النموذج
+function parseDecisionJson(rawContent) {
+  const cleanJson = String(rawContent || '{}')
+    .replace(/```json|```/gi, '')
+    .trim();
+  const parsed = JSON.parse(cleanJson);
   const validActions = ['BUY', 'SELL', 'CLOSE', 'HOLD'];
   const action = validActions.includes(parsed.action) ? parsed.action : 'HOLD';
 
   return {
     action,
-    reason: parsed.reason || 'بدون سبب مذكور',
-    skippedByCooldown: false
+    reason: parsed.reason || 'بدون سبب مذكور'
+  };
+}
+
+// استدعاء Mistral أولاً، وعند التعذر التوجه تلقائياً إلى OpenRouter
+async function askAIWithFallback(payload) {
+  const systemPrompt =
+    'محلل عقود آجلة. أرجع JSON فقط: {"action":"BUY|SELL|CLOSE|HOLD","reason":"سبب مختصر"}';
+  const userContent = JSON.stringify(payload);
+  const now = Date.now();
+  let mistralFailureMsg = null;
+
+  // 1. محاولة Mistral إذا كان المفتاح متاحاً ولم نكن داخل فترة التهدئة من 429
+  if (MISTRAL_API_KEY && now >= mistralCooldownUntil) {
+    try {
+      const response = await fetch('https://api.mistral.ai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${MISTRAL_API_KEY}`
+        },
+        body: JSON.stringify({
+          model: 'mistral-small-latest',
+          temperature: 0.2,
+          max_tokens: 120,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userContent }
+          ]
+        })
+      });
+
+      if (response.status === 429) {
+        const retryAfterHeader = Number(response.headers.get('retry-after'));
+        const waitMs =
+          Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
+            ? retryAfterHeader * 1000
+            : RATE_LIMIT_BACKOFF_MS;
+        mistralCooldownUntil = Date.now() + waitMs;
+        throw new Error(`Mistral 429 rate limit (انتظار ${Math.ceil(waitMs / 1000)} ثانية)`);
+      }
+
+      if (!response.ok) {
+        const errText = await response.text();
+        throw new Error(`Mistral error ${response.status}: ${errText}`);
+      }
+
+      const data = await response.json();
+      const parsed = parseDecisionJson(data?.choices?.[0]?.message?.content);
+
+      return {
+        ...parsed,
+        reason: `[Mistral] ${parsed.reason}`,
+        provider: 'mistral'
+      };
+    } catch (err) {
+      mistralFailureMsg = err.message;
+      console.warn('تعذر Mistral، جاري التحويل إلى OpenRouter:', err.message);
+    }
+  } else if (MISTRAL_API_KEY && now < mistralCooldownUntil) {
+    const remSec = Math.ceil((mistralCooldownUntil - now) / 1000);
+    mistralFailureMsg = `Mistral في فترة انتظار (${remSec} ثانية)`;
+  }
+
+  // 2. التوجه إلى الذكاء البديل عبر OpenRouter
+  if (!OPENROUTER_API_KEY) {
+    throw new Error(
+      mistralFailureMsg
+        ? `${mistralFailureMsg} ولا يوجد OPENROUTER_API_KEY بديل`
+        : 'لا يوجد مزود ذكاء اصطناعي متاح'
+    );
+  }
+
+  const orResponse = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${OPENROUTER_API_KEY}`
+    },
+    body: JSON.stringify({
+      model: OPENROUTER_MODEL,
+      temperature: 0.2,
+      max_tokens: 120,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userContent }
+      ]
+    })
+  });
+
+  if (!orResponse.ok) {
+    const errText = await orResponse.text();
+    throw new Error(
+      `تعذر Mistral (${mistralFailureMsg || 'غير مفعّل'}) وفشل OpenRouter (${orResponse.status}): ${errText}`
+    );
+  }
+
+  const orData = await orResponse.json();
+  const parsed = parseDecisionJson(orData?.choices?.[0]?.message?.content);
+
+  return {
+    ...parsed,
+    reason: `[OpenRouter:${OPENROUTER_MODEL}] ${parsed.reason}`,
+    provider: 'openrouter'
   };
 }
 
@@ -315,19 +369,19 @@ async function executeDecision(decision, { availableBalance, markPrice, position
     });
     return {
       action: 'CLOSE',
-      reason: `خروج طارئ عند ${openPos.pnlPercent.toFixed(2)}%`
+      reason: `خروج طارئ عند ${openPos.pnlPercent.toFixed(2)}%`,
+      provider: decision.provider
     };
   }
 
-  // 2. إذا كان القرار ناتجاً عن فترة التهدئة بعد 429، لا تنفذ أمراً جديداً
-  if (decision.skippedByCooldown) {
-    return decision;
-  }
-
-  // 3. قرار إغلاق الصفقة الحالية
+  // 2. قرار إغلاق الصفقة الحالية
   if (decision.action === 'CLOSE') {
     if (!openPos) {
-      return { action: 'HOLD', reason: 'لا توجد صفقة مفتوحة لإغلاقها' };
+      return {
+        action: 'HOLD',
+        reason: 'لا توجد صفقة مفتوحة لإغلاقها',
+        provider: decision.provider
+      };
     }
     const closeSide = openPos.side === 'LONG' ? 'SELL' : 'BUY';
     await placeOrder({
@@ -340,12 +394,13 @@ async function executeDecision(decision, { availableBalance, markPrice, position
     return decision;
   }
 
-  // 4. قرار فتح صفقة جديدة بكامل الرصيد المتاح
+  // 3. قرار فتح صفقة جديدة بكامل الرصيد المتاح
   if (decision.action === 'BUY' || decision.action === 'SELL') {
     if (openPos) {
       return {
         action: 'HOLD',
-        reason: `صفقة ${openPos.side} مفتوحة بالفعل؛ انتظر CLOSE قبل فتح صفقة جديدة`
+        reason: `صفقة ${openPos.side} مفتوحة بالفعل؛ انتظر CLOSE قبل فتح صفقة جديدة`,
+        provider: decision.provider
       };
     }
 
@@ -361,7 +416,8 @@ async function executeDecision(decision, { availableBalance, markPrice, position
     if (qty <= 0) {
       return {
         action: 'HOLD',
-        reason: 'الرصيد المتاح غير كافٍ لفتح صفقة'
+        reason: 'الرصيد المتاح غير كافٍ لفتح صفقة',
+        provider: decision.provider
       };
     }
 
@@ -386,7 +442,6 @@ async function runBotCycle() {
     const availableBalance = await getAvailableBalance();
     let positions = await getOpenPositions(SYMBOL, markPrice);
 
-    // إرسال آخر 5 شموع فقط لتقليل استهلاك التوكنات
     const compactCandles = candles.slice(-5).map((c) => ({
       o: c.open,
       h: c.high,
@@ -395,7 +450,7 @@ async function runBotCycle() {
       v: c.volume
     }));
 
-    const aiDecision = await askMistral({
+    const aiDecision = await askAIWithFallback({
       sym: SYMBOL,
       px: markPrice,
       bal: Number(availableBalance.toFixed(2)),
@@ -430,7 +485,7 @@ async function runBotCycle() {
     };
 
     console.log(
-      `[${new Date().toISOString()}] السعر: ${markPrice} | القرار: ${finalDecision.action} | الصفقات: ${positions.length}`
+      `[${new Date().toISOString()}] المزود: ${finalDecision.provider} | السعر: ${markPrice} | القرار: ${finalDecision.action} | الصفقات: ${positions.length}`
     );
   } catch (err) {
     console.error('خطأ في دورة البوت:', err.message);
