@@ -33,7 +33,7 @@ const SCAN_CANDIDATES_LIMIT = Number(process.env.SCAN_CANDIDATES_LIMIT || 20);
 const MIN_24H_QUOTE_VOLUME = Number(process.env.MIN_24H_QUOTE_VOLUME || 100000);
 const MAX_OPEN_POSITIONS = Number(process.env.MAX_OPEN_POSITIONS || 1);
 const TRADE_MARGIN_PCT = Number(process.env.TRADE_MARGIN_PCT || 1);
-const SAFETY_BUFFER = Number(process.env.SAFETY_BUFFER || 0);
+const SAFETY_BUFFER = Math.max(0.02, Math.min(0.5, Number(process.env.SAFETY_BUFFER || 0.08)));
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 120_000);
 const RATE_LIMIT_BACKOFF_MS = Number(process.env.RATE_LIMIT_BACKOFF_MS || 180_000);
 
@@ -422,10 +422,11 @@ function validateContractQuantity(symbol, quantity, price) {
   }
 
   const notional = quantity * price;
-  if (spec.minNotional > 0 && notional < spec.minNotional) {
+  const effectiveNotional = notional * (1 - SAFETY_BUFFER);
+  if (spec.minNotional > 0 && (notional < spec.minNotional || effectiveNotional < spec.minNotional)) {
     return {
       valid: false,
-      reason: `قيمة الصفقة ${notional.toFixed(8)} أقل من الحد المالي ${spec.minNotional}`
+      reason: `قيمة الصفقة ${notional.toFixed(8)} (وبعد خصم هامش الرسوم ${effectiveNotional.toFixed(8)}) أقل من الحد المالي ${spec.minNotional}`
     };
   }
 
@@ -1285,6 +1286,29 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
       calculateFullCapitalQuantity(availableBalance, appliedLeverage, markPrice, SAFETY_BUFFER)
     );
     const finalNotional = Number((finalQty * markPrice).toFixed(8));
+
+    const finalValidation = validateContractQuantity(targetSymbol, finalQty, markPrice);
+    if (!finalValidation.valid) {
+      holdOrSkipReason = `${finalValidation.reason}؛ سيتم تخطي العملة دون فتح صفقة`;
+      return {
+        result: {
+          ...decision,
+          symbol: targetSymbol,
+          leverage: appliedLeverage,
+          markPrice,
+          action: 'HOLD',
+          reason: holdOrSkipReason
+        },
+        diag: {
+          ...baseDiag,
+          calculatedQty: finalQty,
+          notionalUSDT: finalNotional,
+          holdOrSkipReason,
+          lastOrderPayload: null,
+          bingxOrderError: null
+        }
+      };
+    }
 
     try {
       const orderRes = await placeOrder({
