@@ -32,8 +32,8 @@ const KLINES_LIMIT = Number(process.env.KLINES_LIMIT || 35);
 const SCAN_CANDIDATES_LIMIT = Number(process.env.SCAN_CANDIDATES_LIMIT || 20);
 const MIN_24H_QUOTE_VOLUME = Number(process.env.MIN_24H_QUOTE_VOLUME || 100000);
 const MAX_OPEN_POSITIONS = Number(process.env.MAX_OPEN_POSITIONS || 1);
-const TRADE_MARGIN_PCT = Number(process.env.TRADE_MARGIN_PCT || 0.10);
-const SAFETY_BUFFER = Number(process.env.SAFETY_BUFFER || 0.02);
+const TRADE_MARGIN_PCT = Number(process.env.TRADE_MARGIN_PCT || 1);
+const SAFETY_BUFFER = Number(process.env.SAFETY_BUFFER || 0);
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 120_000);
 const RATE_LIMIT_BACKOFF_MS = Number(process.env.RATE_LIMIT_BACKOFF_MS || 180_000);
 
