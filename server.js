@@ -32,12 +32,12 @@ const GROQ_CANDIDATE_MODELS = Array.from(
   )
 );
 
-// مفاتيح BingX
+// مفاتيح BingX - مضبوطة افتراضياً على التداول الحقيقي (live)
 const BINGX_API_KEY = process.env.BINGX_API_KEY;
 const BINGX_API_SECRET = process.env.BINGX_API_SECRET;
-const BINGX_ENV = (process.env.BINGX_ENV || 'demo').toLowerCase();
+const BINGX_ENV = (process.env.BINGX_ENV || 'live').toLowerCase();
 
-// إعدادات التشغيل والاصطياد السريع
+// إعدادات التشغيل والاصطياد السريع الحر
 const FALLBACK_SYMBOL = process.env.SYMBOL || 'BTC-USDT';
 const TIMEFRAME = process.env.TIMEFRAME || '1m';
 const SCAN_CANDIDATES_LIMIT = Number(process.env.SCAN_CANDIDATES_LIMIT || 12);
@@ -46,12 +46,12 @@ const INTERVAL_MS = Number(process.env.INTERVAL_MS || 120_000);
 const RATE_LIMIT_BACKOFF_MS = Number(process.env.RATE_LIMIT_BACKOFF_MS || 180_000);
 
 const BINGX_BASE_URL =
-  BINGX_ENV === 'live'
-    ? 'https://open-api.bingx.com'
-    : 'https://open-api-vst.bingx.com';
+  BINGX_ENV === 'demo'
+    ? 'https://open-api-vst.bingx.com'
+    : 'https://open-api.bingx.com';
 
 if (!BINGX_API_KEY || !BINGX_API_SECRET) {
-  console.error('خطأ: يجب ضبط BINGX_API_KEY و BINGX_API_SECRET في متغيرات البيئة.');
+  console.error('خطأ: يجب ضبط BINGX_API_KEY و BINGX_API_SECRET الخاصة بالحساب الحقيقي في متغيرات البيئة.');
   process.exit(1);
 }
 
@@ -61,6 +61,15 @@ if (!MISTRAL_API_KEY && !OPENROUTER_API_KEY && !GROQ_API_KEY) {
   );
   process.exit(1);
 }
+
+// معالجة الأخطاء غير الملتقطة على مستوى العملية لضمان استقرار الخادم
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled Rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught Exception:', err);
+});
 
 const cooldownUntil = {
   mistral: 0,
@@ -139,7 +148,13 @@ async function bingxRequest(method, endpoint, params = {}, signed = true) {
   const headers = { 'Content-Type': 'application/json' };
   if (signed) headers['X-BX-APIKEY'] = BINGX_API_KEY;
 
-  const res = await fetch(url, { method, headers });
+  let res;
+  try {
+    res = await fetch(url, { method, headers });
+  } catch (netErr) {
+    throw new Error(`فشل الاتصال بشبكة BingX [${endpoint}]: ${netErr.message}`);
+  }
+
   const text = await res.text();
 
   let json;
@@ -306,21 +321,38 @@ async function getAllOpenPositions(currentMarkPrice) {
     });
 }
 
+// ضبط الرافعة مع دعم BOTH في وضع الاتجاه الفردي والعودة للاتجاه المحدد عند الحاجة
 async function setLeverage(symbol, side, leverage) {
-  return bingxRequest('POST', '/openApi/swap/v2/trade/leverage', {
-    symbol,
-    side,
-    leverage
-  });
+  const candidates = Array.from(new Set(['BOTH', side].filter(Boolean)));
+  let lastErr = null;
+
+  for (const s of candidates) {
+    try {
+      return await bingxRequest('POST', '/openApi/swap/v2/trade/leverage', {
+        symbol,
+        side: s,
+        leverage
+      });
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  throw lastErr || new Error('تعذر ضبط الرافعة على BingX');
 }
 
 async function placeOrder({ symbol, side, positionSide, quantity, reduceOnly = false }) {
+  const formattedQty = Number(Number(quantity).toFixed(4));
+  if (!Number.isFinite(formattedQty) || formattedQty <= 0) {
+    throw new Error(`الكمية المرسلة غير صالحة للأمر: ${quantity}`);
+  }
+
   const params = {
     symbol,
     side,
     positionSide,
     type: 'MARKET',
-    quantity: Number(quantity.toFixed(4))
+    quantity: formattedQty
   };
   if (reduceOnly) params.reduceOnly = 'true';
 
@@ -389,14 +421,18 @@ function isLikelyChatModel(id) {
 }
 
 async function fetchAvailableChatModels(baseUrl, apiKey) {
-  const modelsUrl = baseUrl.replace('/chat/completions', '/models');
-  const res = await fetch(modelsUrl, {
-    headers: { Authorization: `Bearer ${apiKey}` }
-  });
-  if (!res.ok) return [];
-  const json = await res.json();
-  const list = Array.isArray(json.data) ? json.data : [];
-  return list.map((m) => m.id).filter(isLikelyChatModel);
+  try {
+    const modelsUrl = baseUrl.replace('/chat/completions', '/models');
+    const res = await fetch(modelsUrl, {
+      headers: { Authorization: `Bearer ${apiKey}` }
+    });
+    if (!res.ok) return [];
+    const json = await res.json();
+    const list = Array.isArray(json.data) ? json.data : [];
+    return list.map((m) => m.id).filter(isLikelyChatModel);
+  } catch {
+    return [];
+  }
 }
 
 async function callOpenAICompatibleProvider({
@@ -452,7 +488,13 @@ async function callOpenAICompatibleProvider({
 
   for (let i = 0; i < modelsToTry.length; i++) {
     const targetModel = modelsToTry[i];
-    const response = await sendChatRequest(targetModel);
+    let response;
+    try {
+      response = await sendChatRequest(targetModel);
+    } catch (netErr) {
+      lastErrorMsg = `${label} شبكة [${targetModel}]: ${netErr.message}`;
+      continue;
+    }
 
     if (response.status === 429) {
       const retryAfterHeader = Number(response.headers.get('retry-after'));
@@ -502,7 +544,7 @@ async function callOpenAICompatibleProvider({
 
 // 1) Mistral -> 2) OpenRouter -> 3) Groq
 async function askAIWithTripleFallback(payload, availableSymbols) {
-  const systemPrompt = `أنت بوت اصطياد سريع (Scalping / Sniper) في عقود الآجلة على BingX.
+  const systemPrompt = `أنت بوت اصطياد سريع (Scalping / Sniper) في عقود الآجلة الحقيقية على BingX.
 تم تجهيز تحليل متقدم لكل عملة من المنصة (زخم mom1Pct/mom3Pct، قفزة حجم volSpike، موقع السعر في المدى rangePos، ذيول wickImb، ودرجة السرعة scalpScore).
 اختر بحرية العملة التي تراها من المنصة، والقرار (BUY|SELL|CLOSE|HOLD)، والرافعة المالية التي تراها مناسبة لحجم الرصيد وحركة الاصطياد السريعة دون تقييد مني.
 ركز على الاصطياد السريع والخروج الفوري عند تغير الزخم أو انعكاس السعر، ولا تلتزم بصفقات طويلة.
@@ -627,7 +669,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
       };
     } catch (err) {
       bingxOrderError = err.message;
-      holdOrSkipReason = `فشل إغلاق الصفقة على BingX: ${err.message}`;
+      holdOrSkipReason = `فشل إغلاق الصفقة الحقيقية على BingX: ${err.message}`;
       return {
         result: {
           ...decision,
@@ -667,7 +709,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
     }
 
     if (availableBalance <= 0) {
-      holdOrSkipReason = `الرصيد المتاح (${availableBalance}) يساوي أو أقل من صفر في حساب العقود`;
+      holdOrSkipReason = `الرصيد الحقيقي المتاح (${availableBalance}) يساوي أو أقل من صفر في حساب العقود`;
       return {
         result: {
           ...decision,
@@ -708,7 +750,12 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
       const positionSide = decision.action === 'BUY' ? 'LONG' : 'SHORT';
       const orderSide = decision.action === 'BUY' ? 'BUY' : 'SELL';
 
-      await setLeverage(targetSymbol, positionSide, chosenLeverage);
+      try {
+        await setLeverage(targetSymbol, positionSide, chosenLeverage);
+      } catch (levErr) {
+        console.warn(`تنبيه ضبط الرافعة [${targetSymbol}] (${chosenLeverage}x):`, levErr.message);
+      }
+
       await placeOrder({
         symbol: targetSymbol,
         side: orderSide,
@@ -813,6 +860,7 @@ async function runBotCycle() {
     const { decision: aiDecision, aiErrors } = await askAIWithTripleFallback(
       {
         style: 'fast-scalp-sniper',
+        env: BINGX_ENV,
         tf: TIMEFRAME,
         bal: Number(availableBalance.toFixed(2)),
         openPos: positions.map((p) => ({
@@ -874,7 +922,7 @@ async function runBotCycle() {
     };
 
     console.log(
-      `[${cycleTime}] المزود: ${finalDecision.provider} (${aiDecision.modelUsed || '-'}) | العملة: ${finalDecision.symbol} | السعر: ${primaryPrice} | الرصيد: ${updatedBalance} | الكمية: ${lastDiagnostics.calculatedQty} | القرار: ${finalDecision.action} | الرافعة: ${finalDecision.leverage}x | الصفقات: ${positions.length}${diag.holdOrSkipReason ? ` | السبب: ${diag.holdOrSkipReason}` : ''}`
+      `[${cycleTime}] [LIVE] المزود: ${finalDecision.provider} (${aiDecision.modelUsed || '-'}) | العملة: ${finalDecision.symbol} | السعر: ${primaryPrice} | الرصيد: ${updatedBalance} | الكمية: ${lastDiagnostics.calculatedQty} | القرار: ${finalDecision.action} | الرافعة: ${finalDecision.leverage}x | الصفقات: ${positions.length}${diag.holdOrSkipReason ? ` | السبب: ${diag.holdOrSkipReason}` : ''}`
     );
   } catch (err) {
     console.error('خطأ في دورة البوت:', err.message);
