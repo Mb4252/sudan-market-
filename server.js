@@ -62,7 +62,6 @@ const cooldownUntil = {
   groq: 0
 };
 
-// حفظ أفضل موديل نجح فعلياً لكل مزود وتجنب الموديلات الفاشلة مؤقتاً
 const cachedWorkingModel = {
   mistral: null,
   openrouter: null,
@@ -401,9 +400,12 @@ function calculateFullCapitalQuantity(availableBalance, leverage, price, safetyB
 }
 
 function parseDecisionJson(rawContent, availableSymbols = []) {
-  const cleanJson = String(rawContent || '{}')
+  const text = String(rawContent || '').trim();
+  const fencedMatch = text.match(/\{[\s\S]*\}/);
+  const cleanJson = (fencedMatch ? fencedMatch[0] : text)
     .replace(/```json|```/gi, '')
     .trim();
+
   const parsed = JSON.parse(cleanJson);
 
   const validActions = ['BUY', 'SELL', 'CLOSE', 'HOLD'];
@@ -446,11 +448,12 @@ function isLikelyChatModel(id) {
     'moderation',
     'transcribe',
     'safeguard',
-    'rerank'
+    'rerank',
+    'gpt-oss'
   ];
   if (blockedKeywords.some((k) => lower.includes(k))) return false;
 
-  const preferredPrefixes = ['llama', 'qwen', 'gemma', 'mistral', 'deepseek', 'mixtral', 'gpt'];
+  const preferredPrefixes = ['llama', 'qwen', 'gemma', 'mistral', 'deepseek', 'mixtral'];
   return preferredPrefixes.some((p) => lower.includes(p));
 }
 
@@ -490,18 +493,18 @@ async function callOpenAICompatibleProvider({
     throw new Error(`${label} في فترة انتظار (${remSec} ثانية)`);
   }
 
-  const sendChatRequest = async (targetModel) => {
+  const sendChatRequest = async (targetModel, jsonMode) => {
     const body = {
       model: targetModel,
       temperature: 0.35,
-      max_tokens: 160,
+      max_tokens: 180,
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userContent }
       ]
     };
 
-    if (useJsonFormat) {
+    if (jsonMode) {
       body.response_format = { type: 'json_object' };
     }
 
@@ -515,7 +518,68 @@ async function callOpenAICompatibleProvider({
     });
   };
 
-  // البدء بأفضل موديل ناجح محفوظ ثم الموديل المطلوب ثم جلب بديل واحد فقط إذا لزم
+  async function trySingleModel(targetModel) {
+    let response;
+    try {
+      response = await sendChatRequest(targetModel, useJsonFormat);
+    } catch (netErr) {
+      throw { retryableModel: true, message: `${label} شبكة [${targetModel}]: ${netErr.message}` };
+    }
+
+    // إذا فشل التحقق من JSON أو أرجع 400 بسبب json_object، أعد المحاولة بدون json_object
+    if (!response.ok && response.status === 400 && useJsonFormat) {
+      const firstErr = await response.text();
+      if (firstErr.includes('json_validate_failed') || firstErr.includes('response_format')) {
+        try {
+          response = await sendChatRequest(targetModel, false);
+        } catch (netErr) {
+          throw {
+            retryableModel: true,
+            message: `${label} شبكة [${targetModel}]: ${netErr.message}`
+          };
+        }
+      } else {
+        throw {
+          retryableModel: true,
+          message: `${label} error (400) [${targetModel}]: ${firstErr}`
+        };
+      }
+    }
+
+    if (response.status === 429) {
+      const retryAfterHeader = Number(response.headers.get('retry-after'));
+      const waitMs = Math.max(
+        30_000,
+        Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
+          ? retryAfterHeader * 1000
+          : RATE_LIMIT_BACKOFF_MS
+      );
+      cooldownUntil[id] = Date.now() + waitMs;
+      throw {
+        retryableModel: false,
+        message: `${label} 429 rate limit (انتظار ${Math.ceil(waitMs / 1000)} ثانية)`
+      };
+    }
+
+    if (!response.ok) {
+      const errText = await response.text();
+      throw {
+        retryableModel: [400, 403, 404].includes(response.status),
+        message: `${label} error (${response.status}) [${targetModel}]: ${errText}`
+      };
+    }
+
+    const data = await response.json();
+    const parsed = parseDecisionJson(data?.choices?.[0]?.message?.content, availableSymbols);
+    cachedWorkingModel[id] = targetModel;
+    return {
+      ...parsed,
+      modelUsed: targetModel,
+      reason: `[${label}:${targetModel}] ${parsed.reason}`,
+      provider: id
+    };
+  }
+
   const initialCandidates = Array.from(
     new Set([cachedWorkingModel[id], model].filter(Boolean))
   ).filter((m) => !badModelsCache[id].has(m));
@@ -523,92 +587,35 @@ async function callOpenAICompatibleProvider({
   let lastErrorMsg = '';
 
   for (const targetModel of initialCandidates) {
-    let response;
     try {
-      response = await sendChatRequest(targetModel);
-    } catch (netErr) {
-      lastErrorMsg = `${label} شبكة [${targetModel}]: ${netErr.message}`;
-      continue;
-    }
-
-    if (response.status === 429) {
-      const retryAfterHeader = Number(response.headers.get('retry-after'));
-      const waitMs = Math.max(
-        30_000,
-        Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
-          ? retryAfterHeader * 1000
-          : RATE_LIMIT_BACKOFF_MS
-      );
-      cooldownUntil[id] = Date.now() + waitMs;
-      throw new Error(`${label} 429 rate limit (انتظار ${Math.ceil(waitMs / 1000)} ثانية)`);
-    }
-
-    if (response.ok) {
-      const data = await response.json();
-      const parsed = parseDecisionJson(data?.choices?.[0]?.message?.content, availableSymbols);
-      cachedWorkingModel[id] = targetModel;
-      return {
-        ...parsed,
-        modelUsed: targetModel,
-        reason: `[${label}:${targetModel}] ${parsed.reason}`,
-        provider: id
-      };
-    }
-
-    const errText = await response.text();
-    lastErrorMsg = `${label} error (${response.status}) [${targetModel}]: ${errText}`;
-
-    if ([400, 403, 404].includes(response.status)) {
-      badModelsCache[id].add(targetModel);
-      if (cachedWorkingModel[id] === targetModel) {
-        cachedWorkingModel[id] = null;
+      return await trySingleModel(targetModel);
+    } catch (errObj) {
+      lastErrorMsg = errObj.message || String(errObj);
+      if (errObj.retryableModel) {
+        badModelsCache[id].add(targetModel);
+        if (cachedWorkingModel[id] === targetModel) {
+          cachedWorkingModel[id] = null;
+        }
+        continue;
       }
-      continue;
+      throw new Error(lastErrorMsg);
     }
-
-    throw new Error(lastErrorMsg);
   }
 
-  // تجربة موديل نصي مكتشف واحد فقط حتى لا نضرب حد الطلبات
   const discovered = (await fetchAvailableChatModels(url, apiKey)).filter(
     (m) => !badModelsCache[id].has(m)
   );
   if (discovered.length > 0) {
     const fallbackModel = discovered[0];
-    let response;
     try {
-      response = await sendChatRequest(fallbackModel);
-    } catch (netErr) {
-      throw new Error(`${label} شبكة [${fallbackModel}]: ${netErr.message}`);
+      return await trySingleModel(fallbackModel);
+    } catch (errObj) {
+      badModelsCache[id].add(fallbackModel);
+      lastErrorMsg = errObj.message || String(errObj);
+      if (!errObj.retryableModel) {
+        throw new Error(lastErrorMsg);
+      }
     }
-
-    if (response.status === 429) {
-      const retryAfterHeader = Number(response.headers.get('retry-after'));
-      const waitMs = Math.max(
-        30_000,
-        Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
-          ? retryAfterHeader * 1000
-          : RATE_LIMIT_BACKOFF_MS
-      );
-      cooldownUntil[id] = Date.now() + waitMs;
-      throw new Error(`${label} 429 rate limit (انتظار ${Math.ceil(waitMs / 1000)} ثانية)`);
-    }
-
-    if (response.ok) {
-      const data = await response.json();
-      const parsed = parseDecisionJson(data?.choices?.[0]?.message?.content, availableSymbols);
-      cachedWorkingModel[id] = fallbackModel;
-      return {
-        ...parsed,
-        modelUsed: fallbackModel,
-        reason: `[${label}:${fallbackModel}] ${parsed.reason}`,
-        provider: id
-      };
-    }
-
-    const errText = await response.text();
-    badModelsCache[id].add(fallbackModel);
-    lastErrorMsg = `${label} error (${response.status}) [${fallbackModel}]: ${errText}`;
   }
 
   throw new Error(lastErrorMsg || `فشلت النماذج المتاحة لدى ${label}`);
