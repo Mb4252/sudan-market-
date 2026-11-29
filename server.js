@@ -245,13 +245,29 @@ async function getPositionMode() {
 
   const value = data?.dualSidePosition;
 
-  if (typeof value !== 'boolean') {
-    throw new Error(
-      `تعذر تحديد وضع الحساب من BingX: ${JSON.stringify(data)}`
-    );
+  if (
+    value === true ||
+    value === 'true' ||
+    value === 1 ||
+    value === '1'
+  ) {
+    console.log('وضع حساب BingX: HEDGE');
+    return true;
   }
 
-  return value;
+  if (
+    value === false ||
+    value === 'false' ||
+    value === 0 ||
+    value === '0'
+  ) {
+    console.log('وضع حساب BingX: ONE-WAY');
+    return false;
+  }
+
+  throw new Error(
+    `قيمة وضع الحساب غير معروفة: ${JSON.stringify(data)}`
+  );
 }
 
 async function getPlatformContracts() {
