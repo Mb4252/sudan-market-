@@ -29,7 +29,10 @@ const BINGX_ENV = (process.env.BINGX_ENV || 'live').toLowerCase();
 const FALLBACK_SYMBOL = process.env.SYMBOL || 'BTC-USDT';
 const TIMEFRAME = process.env.TIMEFRAME || '1m';
 const KLINES_LIMIT = Number(process.env.KLINES_LIMIT || 35);
-const SCAN_CANDIDATES_LIMIT = Number(process.env.SCAN_CANDIDATES_LIMIT || 12);
+const SCAN_CANDIDATES_LIMIT = Number(process.env.SCAN_CANDIDATES_LIMIT || 20);
+const MIN_24H_QUOTE_VOLUME = Number(process.env.MIN_24H_QUOTE_VOLUME || 100000);
+const MAX_OPEN_POSITIONS = Number(process.env.MAX_OPEN_POSITIONS || 1);
+const TRADE_MARGIN_PCT = Number(process.env.TRADE_MARGIN_PCT || 0.10);
 const SAFETY_BUFFER = Number(process.env.SAFETY_BUFFER || 0.02);
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 120_000);
 const RATE_LIMIT_BACKOFF_MS = Number(process.env.RATE_LIMIT_BACKOFF_MS || 180_000);
@@ -39,8 +42,8 @@ const MIN_PROFIT_PCT = Number(process.env.MIN_PROFIT_PCT || 0.15);
 const ALLOW_NO_LOSS_SELL = String(process.env.ALLOW_NO_LOSS_SELL || 'true').toLowerCase() !== 'false';
 
 // إعدادات التكيف مع الرافعة المالية
-const LEVERAGE_ADAPT_STEP = Number(process.env.LEVERAGE_ADAPT_STEP || 5);
-const LEVERAGE_ADAPT_MAX = Number(process.env.LEVERAGE_ADAPT_MAX || 50);
+const LEVERAGE_ADAPT_STEP = Math.max(1, Number(process.env.LEVERAGE_ADAPT_STEP || 5));
+const LEVERAGE_ADAPT_MAX = Math.max(1, Number(process.env.LEVERAGE_ADAPT_MAX || 50));
 
 const BINGX_BASE_URL =
   BINGX_ENV === 'demo'
@@ -88,6 +91,7 @@ const badModelsCache = {
 };
 
 const contractSpecsMap = new Map();
+const topGainersMap = new Map();
 
 let botState = {
   env: BINGX_ENV,
@@ -125,6 +129,14 @@ let lastDiagnostics = {
   bingxOrderError: null,
   aiErrors: []
 };
+
+function adaptLeverage(rawLeverage) {
+  const num = Number(rawLeverage);
+  if (!Number.isFinite(num) || num < 1) return Math.min(10, LEVERAGE_ADAPT_MAX);
+  const stepped = Math.round(num / LEVERAGE_ADAPT_STEP) * LEVERAGE_ADAPT_STEP;
+  const clampedStep = Math.max(1, stepped);
+  return Math.min(clampedStep, LEVERAGE_ADAPT_MAX);
+}
 
 function serializeBingXValue(value) {
   if (value !== null && typeof value === 'object') {
@@ -234,13 +246,23 @@ async function getPositionMode() {
 }
 
 async function getPlatformContracts() {
-  const data = await bingxRequest('GET', '/openApi/swap/v2/quote/contracts', {}, false);
-  const list = Array.isArray(data) ? data : [];
+  // جلب جميع العقود النشطة
+  const contractData = await bingxRequest(
+    'GET',
+    '/openApi/swap/v2/quote/contracts',
+    {},
+    false
+  );
+
+  const contracts = Array.isArray(contractData) ? contractData : [];
 
   contractSpecsMap.clear();
 
-  for (const c of list) {
+  const activeSymbols = new Set();
+
+  for (const c of contracts) {
     if (!c.symbol) continue;
+
     const precision = Number(c.quantityPrecision);
     const stepSize = Number(c.stepSize || 0);
 
@@ -248,30 +270,90 @@ async function getPlatformContracts() {
       minQty: Number(c.tradeMinQuantity || c.minQty || 0),
       minNotional: Number(c.minNotional || c.tradeMinUSDT || 0),
       stepSize: Number.isFinite(stepSize) ? stepSize : 0,
-      quantityPrecision: Number.isInteger(precision) && precision >= 0 ? precision : null,
+      quantityPrecision:
+        Number.isInteger(precision) && precision >= 0 ? precision : null,
       status: c.status,
       raw: c
     });
+
+    const status = String(c.status ?? '').toUpperCase();
+    const active =
+      c.status === undefined ||
+      Number(c.status) === 1 ||
+      status === 'ACTIVE' ||
+      status === 'TRADING';
+
+    if (
+      active &&
+      String(c.symbol).endsWith('-USDT') &&
+      String(c.apiStateOpen ?? 'true').toLowerCase() !== 'false'
+    ) {
+      activeSymbols.add(c.symbol);
+    }
   }
 
-  const active = list.filter((c) => {
-    const status = String(c.status ?? '').toUpperCase();
-    return (
-      c.symbol &&
-      (c.status === undefined ||
-        Number(c.status) === 1 ||
-        status === 'ACTIVE' ||
-        status === 'TRADING')
+  // جلب إحصائيات ارتفاع وانخفاض جميع عقود Futures
+  const tickerData = await bingxRequest(
+    'GET',
+    '/openApi/swap/v2/quote/ticker',
+    {},
+    false
+  );
+
+  const tickers = Array.isArray(tickerData)
+    ? tickerData
+    : tickerData && tickerData.symbol
+      ? [tickerData]
+      : [];
+
+  const gainers = tickers
+    .filter((t) => {
+      if (!activeSymbols.has(t.symbol)) return false;
+
+      const change = Number(t.priceChangePercent);
+      const quoteVolume = Number(t.quoteVolume);
+      const lastPrice = Number(t.lastPrice);
+
+      return (
+        Number.isFinite(change) &&
+        change > 0 &&
+        Number.isFinite(quoteVolume) &&
+        quoteVolume >= MIN_24H_QUOTE_VOLUME &&
+        Number.isFinite(lastPrice) &&
+        lastPrice > 0
+      );
+    })
+    .sort(
+      (a, b) =>
+        Number(b.priceChangePercent) - Number(a.priceChangePercent)
+    )
+    .slice(0, SCAN_CANDIDATES_LIMIT);
+
+  if (!gainers.length) {
+    throw new Error(
+      'لم يتم العثور على عملات صاعدة تحقق شروط السيولة وحجم التداول'
     );
+  }
+
+  topGainersMap.clear();
+
+  gainers.forEach((t, index) => {
+    topGainersMap.set(t.symbol, {
+      rank: index + 1,
+      change24hPct: Number(t.priceChangePercent),
+      quoteVolume24h: Number(t.quoteVolume),
+      lastPrice: Number(t.lastPrice)
+    });
   });
 
-  active.sort((a, b) => {
-    const aUsdt = String(a.symbol).endsWith('-USDT') ? 1 : 0;
-    const bUsdt = String(b.symbol).endsWith('-USDT') ? 1 : 0;
-    return bUsdt - aUsdt || String(a.symbol).localeCompare(String(b.symbol));
-  });
+  console.log(
+    'أفضل العملات الصاعدة:',
+    gainers.map((t, i) =>
+      `${i + 1}. ${t.symbol} (+${Number(t.priceChangePercent).toFixed(2)}%)`
+    ).join(' | ')
+  );
 
-  return active.slice(0, SCAN_CANDIDATES_LIMIT).map((c) => c.symbol);
+  return gainers.map((t) => t.symbol);
 }
 
 function getContractSpec(symbol) {
@@ -352,17 +434,27 @@ function calculateEMA(values, period) {
 
 function calculateRSI(closes, period = 14) {
   if (!Array.isArray(closes) || closes.length < period + 1) return 50;
+
   let gains = 0;
   let losses = 0;
 
-  for (let i = closes.length - period; i < closes.length; i++) {
+  for (let i = 1; i <= period; i++) {
     const diff = closes[i] - closes[i - 1];
     if (diff >= 0) gains += diff;
     else losses += Math.abs(diff);
   }
 
-  const avgGain = gains / period;
-  const avgLoss = losses / period;
+  let avgGain = gains / period;
+  let avgLoss = losses / period;
+
+  for (let i = period + 1; i < closes.length; i++) {
+    const diff = closes[i] - closes[i - 1];
+    const gain = diff > 0 ? diff : 0;
+    const loss = diff < 0 ? Math.abs(diff) : 0;
+    avgGain = (avgGain * (period - 1) + gain) / period;
+    avgLoss = (avgLoss * (period - 1) + loss) / period;
+  }
+
   if (avgLoss === 0) return 100;
   const rs = avgGain / avgLoss;
   return Number((100 - 100 / (1 + rs)).toFixed(2));
@@ -406,17 +498,29 @@ async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = K
   );
 
   const list = Array.isArray(data) ? data : [];
-  const candles = list.map((c) => ({
-    time: c.time,
-    open: Number(c.open),
-    high: Number(c.high),
-    low: Number(c.low),
-    close: Number(c.close),
-    volume: Number(c.volume)
-  }));
+  const candles = list
+    .map((c) => ({
+      time: Number(c.time),
+      open: Number(c.open),
+      high: Number(c.high),
+      low: Number(c.low),
+      close: Number(c.close),
+      volume: Number(c.volume)
+    }))
+    .filter((c) => c.close > 0);
+
+  if (candles.length > 1 && candles[0].time > candles[candles.length - 1].time) {
+    candles.reverse();
+  }
+
+  const gainInfo = topGainersMap.get(symbol) || {
+    rank: null,
+    change24hPct: 0,
+    quoteVolume24h: 0
+  };
 
   if (!candles.length) {
-    return { symbol, markPrice: 0, candles: [], metrics: null };
+    return { symbol, markPrice: 0, gain24h: gainInfo, candles: [], metrics: null };
   }
 
   const last = candles[candles.length - 1];
@@ -445,8 +549,8 @@ async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = K
   const lowerWick = Math.max(0, Math.min(last.open, last.close) - last.low);
   const wickImbalance = candleBody > 0 ? (upperWick - lowerWick) / (candleBody + 1e-9) : 0;
 
-  const emaFast = calculateEMA(closes.slice(-9), 9);
-  const emaSlow = calculateEMA(closes.slice(-21), 21);
+  const emaFast = calculateEMA(closes, 9);
+  const emaSlow = calculateEMA(closes, 21);
   const rsi = calculateRSI(closes, 14);
   const atr = calculateATR(candles, 14);
   const atrPct = last.close > 0 ? (atr / last.close) * 100 : 0;
@@ -476,6 +580,7 @@ async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = K
   return {
     symbol,
     markPrice: last.close,
+    gain24h: gainInfo,
     candles: candles.slice(-5).map((c) => ({
       o: c.open,
       h: c.high,
@@ -484,6 +589,9 @@ async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = K
       v: c.volume
     })),
     metrics: {
+      rank24h: gainInfo.rank,
+      change24hPct: Number(gainInfo.change24hPct.toFixed(3)),
+      quoteVolume24h: gainInfo.quoteVolume24h,
       mom1Pct: Number(mom1Pct.toFixed(3)),
       mom3Pct: Number(mom3Pct.toFixed(3)),
       volSpike: Number(volSpike.toFixed(2)),
@@ -567,18 +675,9 @@ function canClosePositionWithoutLoss(pos) {
   return { allowed: true, reason: null };
 }
 
-async function setLeverage(symbol, side, leverage) {
-  const hedgeMode = await getPositionMode();
+async function setLeverage(symbol, side, leverage, hedgeMode) {
   const correctSide = hedgeMode ? side : 'BOTH';
-
-  if (hedgeMode && !['LONG', 'SHORT'].includes(correctSide)) {
-    throw new Error('اتجاه الرافعة غير صالح في وضع Hedge');
-  }
-
-  const lev = Number(leverage);
-  if (!Number.isInteger(lev) || lev < 1) {
-    throw new Error(`قيمة الرافعة غير صالحة: ${leverage}`);
-  }
+  const lev = adaptLeverage(leverage);
 
   const result = await bingxRequest('POST', '/openApi/swap/v2/trade/leverage', {
     symbol,
@@ -587,7 +686,7 @@ async function setLeverage(symbol, side, leverage) {
   });
 
   console.log(`تم ضبط الرافعة: ${symbol} | ${correctSide} | ${lev}x`);
-  return result;
+  return { result, appliedLeverage: lev };
 }
 
 async function placeOrder({
@@ -595,6 +694,7 @@ async function placeOrder({
   side,
   positionSide,
   quantity,
+  markPrice,
   reduceOnly = false,
   hedgeMode
 }) {
@@ -613,8 +713,8 @@ async function placeOrder({
   }
 
   if (!reduceOnly) {
-    const market = await getAdvancedMarketAnalysis(symbol);
-    const specCheck = validateContractQuantity(symbol, formattedQty, market.markPrice);
+    const priceToCheck = markPrice || (await getAdvancedMarketAnalysis(symbol)).markPrice;
+    const specCheck = validateContractQuantity(symbol, formattedQty, priceToCheck);
     if (!specCheck.valid) {
       throw new Error(specCheck.reason);
     }
@@ -644,7 +744,8 @@ async function placeOrder({
 
 function calculateFullCapitalQuantity(availableBalance, leverage, price, safetyBuffer) {
   if (availableBalance <= 0 || price <= 0 || leverage <= 0) return 0;
-  const usableMargin = availableBalance * (1 - safetyBuffer);
+  const marginPct = Number.isFinite(TRADE_MARGIN_PCT) && TRADE_MARGIN_PCT > 0 ? TRADE_MARGIN_PCT : 1;
+  const usableMargin = availableBalance * marginPct * (1 - safetyBuffer);
   const positionValueUSDT = usableMargin * leverage;
   return positionValueUSDT / price;
 }
@@ -670,8 +771,8 @@ function parseDecisionJson(rawContent, availableSymbols = []) {
     chosenSymbol = availableSymbols[0] || FALLBACK_SYMBOL;
   }
 
-  const rawLev = Number(parsed.leverage);
-  const leverage = Number.isFinite(rawLev) && rawLev >= 1 ? Math.round(rawLev) : null;
+  const clampedRawLev = Math.min(10, Number(parsed.leverage) || 5);
+  const leverage = adaptLeverage(clampedRawLev);
 
   return {
     action,
@@ -836,17 +937,60 @@ async function callOpenAICompatibleProvider({
 }
 
 async function askAIWithTripleFallback(payload, availableSymbols) {
-  const systemPrompt = `أنت محلل ومتداول عقود آجلة محترف على BingX يعتمد على التحليل الفني المتقدم وقواعد صارمة تمنع البيع على خسارة.
-يتم تزويدك بمؤشرات فنية لكل عملة: RSI، اتجاه EMA (emaTrend)، موضع السعر مقارنة بـ VWAP (vwapBias)، التذبذب atrPct، الزخم (mom1Pct, mom3Pct)، قفزة الحجم (volSpike)، موقع السعر في المدى (rangePos)، اختلال الذيول (wickImb)، ودرجة القوة (scalpScore).
-قواعد حاسمة:
-1. لا تتخذ قرار دخول (BUY أو SELL) إلا بعد توافق واضح للاتجاه والزخم والسيولة وتجنب التشبع المفرط غير المؤكد.
-2. لا تقترح إغلاق صفقة (CLOSE) إلا عندما تكون الصفقة رابحة بوضوح وتغطي الرسوم (pnlPct >= ${MIN_PROFIT_PCT}) ومع ظهور إشارة انعكاس أو جني ربح. إذا كانت الصفقة خاسرة، اختر HOLD وانتظر ارتداداً رابحاً.
-3. أرجع JSON فقط دون أي نص إضافي بهذا الشكل:
-{"symbol":"اسم_العملة_من_القائمة","action":"BUY|SELL|CLOSE|HOLD","leverage":10,"reason":"تحليل فني مختصر ومباشر"}`;
+  const systemPrompt = `أنت محلل كمي ومتداول عقود آجلة محترف على BingX.
+
+مهمتك تحليل أفضل 20 عملة صاعدة في سوق USDT Futures واختيار أفضل فرصة سكالبينج واحدة فقط.
+
+لكل عملة تتوفر البيانات التالية:
+- ترتيب ارتفاع العملة خلال 24 ساعة.
+- نسبة ارتفاعها خلال 24 ساعة.
+- حجم التداول بالدولار.
+- RSI.
+- EMA trend.
+- VWAP.
+- ATR.
+- الزخم خلال شمعة وثلاث شمعات.
+- قفزة حجم التداول.
+- موقع السعر في النطاق.
+- اختلال الذيول.
+- آخر الشموع.
+
+قواعد التحليل:
+
+1. افحص جميع العملات المرشحة ولا تختَر العملة الأولى تلقائياً.
+2. لا تعتمد على ارتفاع 24 ساعة وحده.
+3. افحص توافق الاتجاه والزخم وحجم التداول.
+4. تجنب الدخول بعد صعود حاد إذا ظهرت علامات إنهاك أو انعكاس.
+5. اختر BUY عندما تكون فرصة الصعود قوية.
+6. اختر SELL عندما تكون فرصة الهبوط قوية، حتى لو كانت العملة من العملات الصاعدة خلال 24 ساعة.
+7. لا تدخل في عملة ذات سيولة ضعيفة أو تذبذب غير مناسب.
+8. افحص المراكز المفتوحة وتجنب فتح مركز مكرر على العملة نفسها.
+9. إذا لم توجد فرصة واضحة، أعد HOLD.
+10. اختر فرصة واحدة فقط في كل دورة.
+11. لا تختر رمزاً غير موجود في قائمة candidates.
+12. لا تقترح رافعة أكبر من 10x.
+13. لا تختر CLOSE إلا عند وجود سبب فني واضح، مع مراعاة قواعد إدارة المخاطر.
+
+أعد JSON فقط:
+
+{
+  "symbol": "اسم العملة",
+  "action": "BUY أو SELL أو CLOSE أو HOLD",
+  "leverage": 5,
+  "reason": "شرح مختصر للتحليل وسبب الاختيار"
+}`;
 
   const userContent = JSON.stringify(payload);
 
   const providers = [
+    {
+      id: 'groq',
+      label: 'Groq',
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+      apiKey: GROQ_API_KEY,
+      model: GROQ_MODEL,
+      useJsonFormat: true
+    },
     {
       id: 'mistral',
       label: 'Mistral',
@@ -862,14 +1006,6 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
       apiKey: OPENROUTER_API_KEY,
       model: OPENROUTER_MODEL,
       useJsonFormat: false
-    },
-    {
-      id: 'groq',
-      label: 'Groq',
-      url: 'https://api.groq.com/openai/v1/chat/completions',
-      apiKey: GROQ_API_KEY,
-      model: GROQ_MODEL,
-      useJsonFormat: true
     }
   ];
 
@@ -893,9 +1029,8 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
   throw new Error(`تعذرت جميع مزودات الذكاء الاصطناعي الثلاثة: ${errors.join(' | ')}`);
 }
 
-async function executeDecision(decision, { availableBalance, positions, marketMap }) {
+async function executeDecision(decision, { availableBalance, positions, marketMap, hedgeMode }) {
   const targetSymbol = decision.symbol || FALLBACK_SYMBOL;
-  const hedgeMode = await getPositionMode();
   const targetMarket =
     marketMap.get(targetSymbol) || (await getAdvancedMarketAnalysis(targetSymbol));
   const markPrice = targetMarket.markPrice;
@@ -903,7 +1038,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
   const anyOpenPos = positions[0] || null;
 
   const spec = getContractSpec(targetSymbol);
-  const chosenLeverage = decision.leverage || 10;
+  const chosenLeverage = adaptLeverage(decision.leverage);
   const rawQty = calculateFullCapitalQuantity(
     availableBalance,
     chosenLeverage,
@@ -974,6 +1109,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
         side: closeSide,
         positionSide: closePositionSide,
         quantity: posToClose.positionAmt,
+        markPrice,
         reduceOnly: !hedgeMode,
         hedgeMode
       });
@@ -1041,6 +1177,27 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
       };
     }
 
+    if (positions.length >= MAX_OPEN_POSITIONS) {
+      holdOrSkipReason =
+        `تم بلوغ الحد الأقصى للمراكز المفتوحة (${MAX_OPEN_POSITIONS})`;
+
+      return {
+        result: {
+          ...decision,
+          symbol: targetSymbol,
+          leverage: chosenLeverage,
+          markPrice,
+          action: 'HOLD',
+          reason: holdOrSkipReason
+        },
+        diag: {
+          ...baseDiag,
+          holdOrSkipReason,
+          bingxOrderError: null
+        }
+      };
+    }
+
     if (availableBalance <= 0 || markPrice <= 0) {
       holdOrSkipReason = 'الرصيد أو السعر غير صالح';
       return {
@@ -1056,49 +1213,23 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
       };
     }
 
-    const leverage = Number(chosenLeverage);
-    if (!Number.isInteger(leverage) || leverage < 1) {
-      holdOrSkipReason = 'قيمة الرافعة غير صالحة';
-      return {
-        result: {
-          ...decision,
-          symbol: targetSymbol,
-          action: 'HOLD',
-          markPrice,
-          reason: holdOrSkipReason
-        },
-        diag: { ...baseDiag, holdOrSkipReason }
-      };
-    }
-
     const positionSide = hedgeMode ? (decision.action === 'BUY' ? 'LONG' : 'SHORT') : 'BOTH';
     const orderSide = decision.action;
 
-    const rawQty = calculateFullCapitalQuantity(
-      availableBalance,
-      leverage,
-      markPrice,
-      SAFETY_BUFFER
-    );
-    const quantity = normalizeOrderQuantity(targetSymbol, rawQty);
-    const notional = Number((quantity * markPrice).toFixed(8));
-
-    const validation = validateContractQuantity(targetSymbol, quantity, markPrice);
+    const validation = validateContractQuantity(targetSymbol, formattedQty, markPrice);
     if (!validation.valid) {
       holdOrSkipReason = `${validation.reason}؛ سيتم تخطي العملة دون فتح صفقة`;
       return {
         result: {
           ...decision,
           symbol: targetSymbol,
-          leverage,
+          leverage: chosenLeverage,
           markPrice,
           action: 'HOLD',
           reason: holdOrSkipReason
         },
         diag: {
           ...baseDiag,
-          calculatedQty: quantity,
-          notionalUSDT: notional,
           holdOrSkipReason,
           lastOrderPayload: null,
           bingxOrderError: null
@@ -1106,35 +1237,42 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
       };
     }
 
+    let appliedLeverage = chosenLeverage;
     try {
-      await setLeverage(targetSymbol, positionSide, leverage);
+      const levRes = await setLeverage(targetSymbol, positionSide, chosenLeverage, hedgeMode);
+      appliedLeverage = levRes.appliedLeverage;
     } catch (levErr) {
       holdOrSkipReason = `تم إلغاء فتح الصفقة لأن ضبط الرافعة فشل: ${levErr.message}`;
       return {
         result: {
           ...decision,
           symbol: targetSymbol,
-          leverage,
+          leverage: chosenLeverage,
           markPrice,
           action: 'HOLD',
           reason: holdOrSkipReason
         },
         diag: {
           ...baseDiag,
-          calculatedQty: quantity,
-          notionalUSDT: notional,
           holdOrSkipReason,
           bingxOrderError: levErr.message
         }
       };
     }
 
+    const finalQty = normalizeOrderQuantity(
+      targetSymbol,
+      calculateFullCapitalQuantity(availableBalance, appliedLeverage, markPrice, SAFETY_BUFFER)
+    );
+    const finalNotional = Number((finalQty * markPrice).toFixed(8));
+
     try {
       const orderRes = await placeOrder({
         symbol: targetSymbol,
         side: orderSide,
         positionSide,
-        quantity,
+        quantity: finalQty,
+        markPrice,
         hedgeMode
       });
 
@@ -1142,15 +1280,15 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
         result: {
           ...decision,
           symbol: targetSymbol,
-          leverage,
+          leverage: appliedLeverage,
           markPrice,
           action: decision.action,
           reason: `${decision.reason} | تم قبول طلب BingX`
         },
         diag: {
           ...baseDiag,
-          calculatedQty: quantity,
-          notionalUSDT: notional,
+          calculatedQty: finalQty,
+          notionalUSDT: finalNotional,
           lastOrderPayload: orderRes.payload,
           holdOrSkipReason: null,
           bingxOrderError: null
@@ -1165,15 +1303,15 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
         result: {
           ...decision,
           symbol: targetSymbol,
-          leverage,
+          leverage: appliedLeverage,
           markPrice,
           action: 'HOLD',
           reason: holdOrSkipReason
         },
         diag: {
           ...baseDiag,
-          calculatedQty: quantity,
-          notionalUSDT: notional,
+          calculatedQty: finalQty,
+          notionalUSDT: finalNotional,
           lastOrderPayload,
           holdOrSkipReason,
           bingxOrderError
@@ -1198,14 +1336,14 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
 async function runBotCycle() {
   const cycleTime = new Date().toISOString();
   try {
+    const hedgeMode = await getPositionMode();
     const platformSymbols = await getPlatformContracts();
     const availableBalance = await getAvailableBalance();
     let positions = await getAllOpenPositions(0);
 
     const openSymbols = positions.map((p) => p.symbol);
-    const symbolsToScan = Array.from(new Set([...openSymbols, ...platformSymbols])).slice(
-      0,
-      SCAN_CANDIDATES_LIMIT
+    const symbolsToScan = Array.from(
+      new Set([...openSymbols, ...platformSymbols])
     );
 
     const analyses = [];
@@ -1228,12 +1366,15 @@ async function runBotCycle() {
     }
 
     const sortedBySpeed = [...analyses].sort(
-      (a, b) => (b.metrics?.scalpScore || 0) - (a.metrics?.scalpScore || 0)
+      (a, b) =>
+        (b.metrics?.change24hPct || 0) -
+        (a.metrics?.change24hPct || 0)
     );
 
     const candidateList = sortedBySpeed.map((a) => ({
       sym: a.symbol,
       px: a.markPrice,
+      gain24h: a.gain24h,
       m: a.metrics,
       k: a.candles
     }));
@@ -1244,6 +1385,7 @@ async function runBotCycle() {
         env: BINGX_ENV,
         tf: TIMEFRAME,
         minProfitPct: MIN_PROFIT_PCT,
+        maxLeverage: Math.min(10, LEVERAGE_ADAPT_MAX),
         bal: Number(availableBalance.toFixed(2)),
         openPos: positions.map((p) => ({
           sym: p.symbol,
@@ -1261,7 +1403,8 @@ async function runBotCycle() {
     const { result: finalDecision, diag } = await executeDecision(aiDecision, {
       availableBalance,
       positions,
-      marketMap
+      marketMap,
+      hedgeMode
     });
 
     const primaryPrice =
