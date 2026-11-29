@@ -101,6 +101,9 @@ let lastDiagnostics = {
   requestedLeverage: null,
   availableBalance: 0,
   calculatedQty: 0,
+  notionalUSDT: 0,
+  minQtySpec: 0,
+  quantityPrecisionSpec: null,
   marketPrice: 0,
   openPositionsCount: 0,
   holdOrSkipReason: null,
@@ -178,9 +181,15 @@ async function getPlatformContracts() {
 
   for (const c of list) {
     if (c.symbol) {
+      const prec =
+        c.quantityPrecision !== undefined && c.quantityPrecision !== null
+          ? Number(c.quantityPrecision)
+          : null;
+      const step = Number(c.stepSize || 0);
       contractSpecsMap.set(c.symbol, {
         minQty: Number(c.tradeMinQuantity || c.minQty || 0),
-        stepSize: Number(c.stepSize || c.quantityPrecision || 0)
+        stepSize: step,
+        quantityPrecision: Number.isFinite(prec) ? prec : null
       });
     }
   }
@@ -204,12 +213,27 @@ async function getPlatformContracts() {
   return active.slice(0, SCAN_CANDIDATES_LIMIT).map((c) => c.symbol);
 }
 
+function getContractSpec(symbol) {
+  return (
+    contractSpecsMap.get(symbol) || {
+      minQty: 0,
+      stepSize: 0,
+      quantityPrecision: null
+    }
+  );
+}
+
 function normalizeOrderQuantity(symbol, rawQty) {
   const qty = Number(rawQty);
   if (!Number.isFinite(qty) || qty <= 0) return 0;
 
-  const spec = contractSpecsMap.get(symbol);
-  if (spec && spec.stepSize > 0 && spec.stepSize < 1) {
+  const spec = getContractSpec(symbol);
+  if (Number.isInteger(spec.quantityPrecision) && spec.quantityPrecision >= 0) {
+    const factor = Math.pow(10, spec.quantityPrecision);
+    return Math.floor(qty * factor) / factor;
+  }
+
+  if (spec.stepSize > 0 && spec.stepSize < 1) {
     const step = spec.stepSize;
     const floored = Math.floor(qty / step) * step;
     const decimals = Math.max(0, Math.min(8, String(step).split('.')[1]?.length || 4));
@@ -526,7 +550,6 @@ async function callOpenAICompatibleProvider({
       throw { retryableModel: true, message: `${label} شبكة [${targetModel}]: ${netErr.message}` };
     }
 
-    // إذا فشل التحقق من JSON أو أرجع 400 بسبب json_object، أعد المحاولة بدون json_object
     if (!response.ok && response.status === 400 && useJsonFormat) {
       const firstErr = await response.text();
       if (firstErr.includes('json_validate_failed') || firstErr.includes('response_format')) {
@@ -687,6 +710,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
   const openPosOnTarget = positions.find((p) => p.symbol === targetSymbol) || null;
   const anyOpenPos = positions[0] || null;
 
+  const spec = getContractSpec(targetSymbol);
   const chosenLeverage = decision.leverage || 10;
   const rawQty = calculateFullCapitalQuantity(
     availableBalance,
@@ -695,9 +719,17 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
     SAFETY_BUFFER
   );
   const formattedQty = normalizeOrderQuantity(targetSymbol, rawQty);
+  const notionalUSDT = Number((formattedQty * markPrice).toFixed(4));
 
   let holdOrSkipReason = null;
   let bingxOrderError = null;
+
+  const baseDiag = {
+    calculatedQty: formattedQty,
+    notionalUSDT,
+    minQtySpec: spec.minQty,
+    quantityPrecisionSpec: spec.quantityPrecision
+  };
 
   if (decision.action === 'CLOSE') {
     const posToClose = openPosOnTarget || anyOpenPos;
@@ -712,11 +744,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           action: 'HOLD',
           reason: `${decision.reason} | ${holdOrSkipReason}`
         },
-        diag: {
-          calculatedQty: formattedQty,
-          holdOrSkipReason,
-          bingxOrderError
-        }
+        diag: { ...baseDiag, holdOrSkipReason, bingxOrderError }
       };
     }
 
@@ -739,7 +767,9 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           action: 'CLOSE'
         },
         diag: {
+          ...baseDiag,
           calculatedQty: posToClose.positionAmt,
+          notionalUSDT: Number((posToClose.positionAmt * markPrice).toFixed(4)),
           holdOrSkipReason: null,
           bingxOrderError: null
         }
@@ -757,7 +787,9 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           reason: `${decision.reason} | ${holdOrSkipReason}`
         },
         diag: {
+          ...baseDiag,
           calculatedQty: posToClose.positionAmt,
+          notionalUSDT: Number((posToClose.positionAmt * markPrice).toFixed(4)),
           holdOrSkipReason,
           bingxOrderError
         }
@@ -777,11 +809,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           action: 'HOLD',
           reason: `${holdOrSkipReason}؛ انتظر CLOSE أولاً للخروج السريع أو عكس الاتجاه`
         },
-        diag: {
-          calculatedQty: formattedQty,
-          holdOrSkipReason,
-          bingxOrderError: null
-        }
+        diag: { ...baseDiag, holdOrSkipReason, bingxOrderError: null }
       };
     }
 
@@ -796,11 +824,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           action: 'HOLD',
           reason: holdOrSkipReason
         },
-        diag: {
-          calculatedQty: formattedQty,
-          holdOrSkipReason,
-          bingxOrderError: null
-        }
+        diag: { ...baseDiag, holdOrSkipReason, bingxOrderError: null }
       };
     }
 
@@ -815,11 +839,22 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           action: 'HOLD',
           reason: holdOrSkipReason
         },
-        diag: {
-          calculatedQty: formattedQty,
-          holdOrSkipReason,
-          bingxOrderError: null
-        }
+        diag: { ...baseDiag, holdOrSkipReason, bingxOrderError: null }
+      };
+    }
+
+    if (spec.minQty > 0 && formattedQty < spec.minQty) {
+      holdOrSkipReason = `الكمية (${formattedQty}) أقل من الحد الأدنى للعقد (${spec.minQty}) على ${targetSymbol}`;
+      return {
+        result: {
+          ...decision,
+          symbol: targetSymbol,
+          leverage: chosenLeverage,
+          markPrice,
+          action: 'HOLD',
+          reason: holdOrSkipReason
+        },
+        diag: { ...baseDiag, holdOrSkipReason, bingxOrderError: null }
       };
     }
 
@@ -847,15 +882,11 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           leverage: chosenLeverage,
           markPrice
         },
-        diag: {
-          calculatedQty: formattedQty,
-          holdOrSkipReason: null,
-          bingxOrderError: null
-        }
+        diag: { ...baseDiag, holdOrSkipReason: null, bingxOrderError: null }
       };
     } catch (err) {
       bingxOrderError = err.message;
-      holdOrSkipReason = `رفضت BingX تنفيذ أمر ${decision.action} على ${targetSymbol}: ${err.message}`;
+      holdOrSkipReason = `رفضت BingX تنفيذ أمر ${decision.action} على ${targetSymbol} (قيمة الصفقة ~${notionalUSDT} USDT): ${err.message}`;
       return {
         result: {
           ...decision,
@@ -865,11 +896,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           action: 'HOLD',
           reason: `${decision.reason} | ${holdOrSkipReason}`
         },
-        diag: {
-          calculatedQty: formattedQty,
-          holdOrSkipReason,
-          bingxOrderError
-        }
+        diag: { ...baseDiag, holdOrSkipReason, bingxOrderError }
       };
     }
   }
@@ -883,11 +910,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
       markPrice,
       action: 'HOLD'
     },
-    diag: {
-      calculatedQty: formattedQty,
-      holdOrSkipReason,
-      bingxOrderError: null
-    }
+    diag: { ...baseDiag, holdOrSkipReason, bingxOrderError: null }
   };
 }
 
@@ -990,7 +1013,10 @@ async function runBotCycle() {
       finalAction: finalDecision.action,
       requestedLeverage: finalDecision.leverage,
       availableBalance: updatedBalance,
-      calculatedQty: Number(Number(diag.calculatedQty || 0).toFixed(6)),
+      calculatedQty: diag.calculatedQty,
+      notionalUSDT: diag.notionalUSDT,
+      minQtySpec: diag.minQtySpec,
+      quantityPrecisionSpec: diag.quantityPrecisionSpec,
       marketPrice: primaryPrice,
       openPositionsCount: positions.length,
       holdOrSkipReason: diag.holdOrSkipReason,
@@ -999,7 +1025,7 @@ async function runBotCycle() {
     };
 
     console.log(
-      `[${cycleTime}] [LIVE] المزود: ${finalDecision.provider} (${aiDecision.modelUsed || '-'}) | العملة: ${finalDecision.symbol} | السعر: ${primaryPrice} | الرصيد: ${updatedBalance} | الكمية: ${lastDiagnostics.calculatedQty} | القرار: ${finalDecision.action} | الرافعة: ${finalDecision.leverage}x | الصفقات: ${positions.length}${diag.holdOrSkipReason ? ` | السبب: ${diag.holdOrSkipReason}` : ''}`
+      `[${cycleTime}] [LIVE] المزود: ${finalDecision.provider} (${aiDecision.modelUsed || '-'}) | العملة: ${finalDecision.symbol} | السعر: ${primaryPrice} | الرصيد: ${updatedBalance} | الكمية: ${lastDiagnostics.calculatedQty} (~${lastDiagnostics.notionalUSDT} USDT) | القرار: ${finalDecision.action} | الرافعة: ${finalDecision.leverage}x | الصفقات: ${positions.length}${diag.holdOrSkipReason ? ` | السبب: ${diag.holdOrSkipReason}` : ''}`
     );
   } catch (err) {
     console.error('خطأ في دورة البوت:', err.message);
