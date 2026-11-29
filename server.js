@@ -20,7 +20,10 @@ const GROQ_CANDIDATE_MODELS = Array.from(
   new Set(
     [
       GROQ_MODEL,
-      ...(process.env.GROQ_FALLBACK_MODELS || '').split(',').map((s) => s.trim()).filter(Boolean),
+      ...(process.env.GROQ_FALLBACK_MODELS || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
       'llama-3.3-70b-versatile',
       'llama-3.1-8b-instant',
       'qwen/qwen3-32b',
@@ -78,6 +81,23 @@ let botState = {
   lastError: null,
   positions: [],
   scannedCount: 0
+};
+
+let lastDiagnostics = {
+  timestamp: null,
+  provider: null,
+  model: null,
+  symbol: null,
+  aiAction: null,
+  finalAction: null,
+  requestedLeverage: null,
+  availableBalance: 0,
+  calculatedQty: 0,
+  marketPrice: 0,
+  openPositionsCount: 0,
+  holdOrSkipReason: null,
+  bingxOrderError: null,
+  aiErrors: []
 };
 
 function signBingXParams(params = {}) {
@@ -287,15 +307,11 @@ async function getAllOpenPositions(currentMarkPrice) {
 }
 
 async function setLeverage(symbol, side, leverage) {
-  try {
-    await bingxRequest('POST', '/openApi/swap/v2/trade/leverage', {
-      symbol,
-      side,
-      leverage
-    });
-  } catch (err) {
-    console.warn(`تنبيه ضبط الرافعة [${symbol}]:`, err.message);
-  }
+  return bingxRequest('POST', '/openApi/swap/v2/trade/leverage', {
+    symbol,
+    side,
+    leverage
+  });
 }
 
 async function placeOrder({ symbol, side, positionSide, quantity, reduceOnly = false }) {
@@ -347,7 +363,6 @@ function parseDecisionJson(rawContent, availableSymbols = []) {
   };
 }
 
-// التحقق من أن النموذج نصي للمحادثة وليس نموذج تصنيف أو صوت أو صور أو تضمين
 function isLikelyChatModel(id) {
   if (!id) return false;
   const lower = String(id).toLowerCase();
@@ -454,6 +469,7 @@ async function callOpenAICompatibleProvider({
       const parsed = parseDecisionJson(data?.choices?.[0]?.message?.content, availableSymbols);
       return {
         ...parsed,
+        modelUsed: targetModel,
         reason: `[${label}:${targetModel}] ${parsed.reason}`,
         provider: id
       };
@@ -462,9 +478,10 @@ async function callOpenAICompatibleProvider({
     const errText = await response.text();
     lastErrorMsg = `${label} error (${response.status}) [${targetModel}]: ${errText}`;
 
-    // إذا فشل الموديل بسبب عدم توفره أو عدم قبول شروطه (400/403/404)، جرّب البدائل ثم اجلب نماذج المحادثة المتاحة
     if ([400, 403, 404].includes(response.status)) {
-      console.warn(`[${label}] تعذر الموديل ${targetModel} (${response.status})، جاري تجربة بديل نصي...`);
+      console.warn(
+        `[${label}] تعذر الموديل ${targetModel} (${response.status})، جاري تجربة بديل نصي...`
+      );
       if (!discoveredFetched && i === modelsToTry.length - 1) {
         discoveredFetched = true;
         const discovered = await fetchAvailableChatModels(url, apiKey);
@@ -528,12 +545,13 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
 
   for (const p of providers) {
     try {
-      return await callOpenAICompatibleProvider({
+      const decision = await callOpenAICompatibleProvider({
         ...p,
         systemPrompt,
         userContent,
         availableSymbols
       });
+      return { decision, aiErrors: errors };
     } catch (err) {
       errors.push(err.message);
       console.warn(`تعذر ${p.label}، جاري الانتقال للمزود التالي:`, err.message);
@@ -552,96 +570,205 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
   const anyOpenPos = positions[0] || null;
 
   const chosenLeverage = decision.leverage || 10;
+  const calculatedQty = calculateFullCapitalQuantity(
+    availableBalance,
+    chosenLeverage,
+    markPrice,
+    SAFETY_BUFFER
+  );
+
+  let holdOrSkipReason = null;
+  let bingxOrderError = null;
 
   if (decision.action === 'CLOSE') {
     const posToClose = openPosOnTarget || anyOpenPos;
     if (!posToClose) {
+      holdOrSkipReason = 'طلب الذكاء الاصطناعي CLOSE ولكن لا توجد صفقة مفتوحة لإغلاقها';
       return {
-        ...decision,
-        symbol: targetSymbol,
-        leverage: chosenLeverage,
-        markPrice,
-        action: 'HOLD',
-        reason: `${decision.reason} | لا توجد صفقة مفتوحة لإغلاقها`
+        result: {
+          ...decision,
+          symbol: targetSymbol,
+          leverage: chosenLeverage,
+          markPrice,
+          action: 'HOLD',
+          reason: `${decision.reason} | ${holdOrSkipReason}`
+        },
+        diag: {
+          calculatedQty,
+          holdOrSkipReason,
+          bingxOrderError
+        }
       };
     }
 
-    const closeSide = posToClose.side === 'LONG' ? 'SELL' : 'BUY';
-    await placeOrder({
-      symbol: posToClose.symbol,
-      side: closeSide,
-      positionSide: posToClose.side,
-      quantity: posToClose.positionAmt,
-      reduceOnly: true
-    });
+    try {
+      const closeSide = posToClose.side === 'LONG' ? 'SELL' : 'BUY';
+      await placeOrder({
+        symbol: posToClose.symbol,
+        side: closeSide,
+        positionSide: posToClose.side,
+        quantity: posToClose.positionAmt,
+        reduceOnly: true
+      });
 
-    return {
-      ...decision,
-      symbol: posToClose.symbol,
-      leverage: posToClose.leverage || chosenLeverage,
-      markPrice,
-      action: 'CLOSE'
-    };
+      return {
+        result: {
+          ...decision,
+          symbol: posToClose.symbol,
+          leverage: posToClose.leverage || chosenLeverage,
+          markPrice,
+          action: 'CLOSE'
+        },
+        diag: {
+          calculatedQty: posToClose.positionAmt,
+          holdOrSkipReason: null,
+          bingxOrderError: null
+        }
+      };
+    } catch (err) {
+      bingxOrderError = err.message;
+      holdOrSkipReason = `فشل إغلاق الصفقة على BingX: ${err.message}`;
+      return {
+        result: {
+          ...decision,
+          symbol: posToClose.symbol,
+          leverage: posToClose.leverage || chosenLeverage,
+          markPrice,
+          action: 'HOLD',
+          reason: `${decision.reason} | ${holdOrSkipReason}`
+        },
+        diag: {
+          calculatedQty: posToClose.positionAmt,
+          holdOrSkipReason,
+          bingxOrderError
+        }
+      };
+    }
   }
 
   if (decision.action === 'BUY' || decision.action === 'SELL') {
     if (openPosOnTarget) {
+      holdOrSkipReason = `توجد صفقة ${openPosOnTarget.side} مفتوحة بالفعل على ${targetSymbol}`;
       return {
-        ...decision,
-        symbol: targetSymbol,
-        leverage: openPosOnTarget.leverage || chosenLeverage,
-        markPrice,
-        action: 'HOLD',
-        reason: `صفقة ${openPosOnTarget.side} مفتوحة بالفعل على ${targetSymbol}؛ أرسل CLOSE أولاً للخروج السريع أو عكس الاتجاه`
+        result: {
+          ...decision,
+          symbol: targetSymbol,
+          leverage: openPosOnTarget.leverage || chosenLeverage,
+          markPrice,
+          action: 'HOLD',
+          reason: `${holdOrSkipReason}؛ انتظر CLOSE أولاً للخروج السريع أو عكس الاتجاه`
+        },
+        diag: {
+          calculatedQty,
+          holdOrSkipReason,
+          bingxOrderError: null
+        }
       };
     }
 
-    const positionSide = decision.action === 'BUY' ? 'LONG' : 'SHORT';
-    const orderSide = decision.action === 'BUY' ? 'BUY' : 'SELL';
-    const qty = calculateFullCapitalQuantity(
-      availableBalance,
-      chosenLeverage,
-      markPrice,
-      SAFETY_BUFFER
-    );
-
-    if (qty <= 0 || markPrice <= 0) {
+    if (availableBalance <= 0) {
+      holdOrSkipReason = `الرصيد المتاح (${availableBalance}) يساوي أو أقل من صفر في حساب العقود`;
       return {
-        ...decision,
-        symbol: targetSymbol,
-        leverage: chosenLeverage,
-        markPrice,
-        action: 'HOLD',
-        reason: 'الرصيد المتاح أو السعر غير كافٍ لتنفيذ أمر الاصطياد'
+        result: {
+          ...decision,
+          symbol: targetSymbol,
+          leverage: chosenLeverage,
+          markPrice,
+          action: 'HOLD',
+          reason: holdOrSkipReason
+        },
+        diag: {
+          calculatedQty,
+          holdOrSkipReason,
+          bingxOrderError: null
+        }
       };
     }
 
-    await setLeverage(targetSymbol, positionSide, chosenLeverage);
-    await placeOrder({
-      symbol: targetSymbol,
-      side: orderSide,
-      positionSide,
-      quantity: qty
-    });
+    if (calculatedQty <= 0 || markPrice <= 0) {
+      holdOrSkipReason = `الكمية المحسوبة (${calculatedQty}) أو السعر (${markPrice}) غير صالح لفتح الصفقة`;
+      return {
+        result: {
+          ...decision,
+          symbol: targetSymbol,
+          leverage: chosenLeverage,
+          markPrice,
+          action: 'HOLD',
+          reason: holdOrSkipReason
+        },
+        diag: {
+          calculatedQty,
+          holdOrSkipReason,
+          bingxOrderError: null
+        }
+      };
+    }
 
-    return {
+    try {
+      const positionSide = decision.action === 'BUY' ? 'LONG' : 'SHORT';
+      const orderSide = decision.action === 'BUY' ? 'BUY' : 'SELL';
+
+      await setLeverage(targetSymbol, positionSide, chosenLeverage);
+      await placeOrder({
+        symbol: targetSymbol,
+        side: orderSide,
+        positionSide,
+        quantity: calculatedQty
+      });
+
+      return {
+        result: {
+          ...decision,
+          symbol: targetSymbol,
+          leverage: chosenLeverage,
+          markPrice
+        },
+        diag: {
+          calculatedQty,
+          holdOrSkipReason: null,
+          bingxOrderError: null
+        }
+      };
+    } catch (err) {
+      bingxOrderError = err.message;
+      holdOrSkipReason = `رفضت BingX تنفيذ أمر ${decision.action} على ${targetSymbol}: ${err.message}`;
+      return {
+        result: {
+          ...decision,
+          symbol: targetSymbol,
+          leverage: chosenLeverage,
+          markPrice,
+          action: 'HOLD',
+          reason: `${decision.reason} | ${holdOrSkipReason}`
+        },
+        diag: {
+          calculatedQty,
+          holdOrSkipReason,
+          bingxOrderError
+        }
+      };
+    }
+  }
+
+  holdOrSkipReason = `قرار الذكاء الاصطناعي هو HOLD: ${decision.reason}`;
+  return {
+    result: {
       ...decision,
       symbol: targetSymbol,
       leverage: chosenLeverage,
-      markPrice
-    };
-  }
-
-  return {
-    ...decision,
-    symbol: targetSymbol,
-    leverage: chosenLeverage,
-    markPrice,
-    action: 'HOLD'
+      markPrice,
+      action: 'HOLD'
+    },
+    diag: {
+      calculatedQty,
+      holdOrSkipReason,
+      bingxOrderError: null
+    }
   };
 }
 
 async function runBotCycle() {
+  const cycleTime = new Date().toISOString();
   try {
     const platformSymbols = await getPlatformContracts();
     const availableBalance = await getAvailableBalance();
@@ -683,7 +810,7 @@ async function runBotCycle() {
       k: a.candles
     }));
 
-    const aiDecision = await askAIWithTripleFallback(
+    const { decision: aiDecision, aiErrors } = await askAIWithTripleFallback(
       {
         style: 'fast-scalp-sniper',
         tf: TIMEFRAME,
@@ -700,7 +827,7 @@ async function runBotCycle() {
       analyses.map((a) => a.symbol)
     );
 
-    const finalDecision = await executeDecision(aiDecision, {
+    const { result: finalDecision, diag } = await executeDecision(aiDecision, {
       availableBalance,
       positions,
       marketMap
@@ -720,22 +847,45 @@ async function runBotCycle() {
       timeframe: TIMEFRAME,
       activeSymbol: finalDecision.symbol,
       leverage: finalDecision.leverage,
-      lastUpdate: new Date().toISOString(),
+      lastUpdate: cycleTime,
       availableBalance: updatedBalance,
       markPrice: primaryPrice,
       lastDecision: finalDecision,
-      lastError: null,
+      lastError: diag.bingxOrderError,
       positions,
       scannedCount: analyses.length
     };
 
+    lastDiagnostics = {
+      timestamp: cycleTime,
+      provider: finalDecision.provider || null,
+      model: aiDecision.modelUsed || null,
+      symbol: finalDecision.symbol,
+      aiAction: aiDecision.action,
+      finalAction: finalDecision.action,
+      requestedLeverage: finalDecision.leverage,
+      availableBalance: updatedBalance,
+      calculatedQty: Number(Number(diag.calculatedQty || 0).toFixed(6)),
+      marketPrice: primaryPrice,
+      openPositionsCount: positions.length,
+      holdOrSkipReason: diag.holdOrSkipReason,
+      bingxOrderError: diag.bingxOrderError,
+      aiErrors
+    };
+
     console.log(
-      `[${new Date().toISOString()}] المزود: ${finalDecision.provider} | العملة: ${finalDecision.symbol} | السعر: ${primaryPrice} | القرار: ${finalDecision.action} | الرافعة: ${finalDecision.leverage}x | الصفقات: ${positions.length}`
+      `[${cycleTime}] المزود: ${finalDecision.provider} (${aiDecision.modelUsed || '-'}) | العملة: ${finalDecision.symbol} | السعر: ${primaryPrice} | الرصيد: ${updatedBalance} | الكمية: ${lastDiagnostics.calculatedQty} | القرار: ${finalDecision.action} | الرافعة: ${finalDecision.leverage}x | الصفقات: ${positions.length}${diag.holdOrSkipReason ? ` | السبب: ${diag.holdOrSkipReason}` : ''}`
     );
   } catch (err) {
     console.error('خطأ في دورة البوت:', err.message);
-    botState.lastUpdate = new Date().toISOString();
+    botState.lastUpdate = cycleTime;
     botState.lastError = err.message;
+    lastDiagnostics = {
+      ...lastDiagnostics,
+      timestamp: cycleTime,
+      holdOrSkipReason: err.message,
+      bingxOrderError: err.message
+    };
   }
 }
 
@@ -743,6 +893,22 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 app.get('/api/status', (req, res) => {
   res.json(botState);
+});
+
+app.get('/api/diagnostics', (req, res) => {
+  res.json({
+    ok: !botState.lastError && !lastDiagnostics.bingxOrderError,
+    botStateSummary: {
+      env: botState.env,
+      activeSymbol: botState.activeSymbol,
+      leverage: botState.leverage,
+      availableBalance: botState.availableBalance,
+      lastDecision: botState.lastDecision,
+      lastError: botState.lastError,
+      positionsCount: botState.positions.length
+    },
+    diagnostics: lastDiagnostics
+  });
 });
 
 app.listen(PORT, () => {
