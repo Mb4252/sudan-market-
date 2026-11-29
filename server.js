@@ -193,7 +193,7 @@ async function getPlatformContracts() {
         minQty: Number(c.tradeMinQuantity || c.minQty || 0),
         minNotional: Number.isFinite(minNotional) ? minNotional : 0,
         stepSize: step,
-        quantityPrecision: Number.isFinite(prec) ? prec : null
+        quantityPrecision: Number.isInteger(prec) ? prec : null
       });
     }
   }
@@ -398,7 +398,8 @@ async function placeOrder({ symbol, side, positionSide, quantity, reduceOnly = f
     throw new Error(`الكمية المحسوبة (${quantity}) بعد التقريب غير صالحة لفتح الأمر`);
   }
 
-  const posSideCandidates = Array.from(new Set(['BOTH', positionSide].filter(Boolean)));
+  // تجربة صيغ positionSide المتوافقة مع وضع التحوط أو الاتجاه الفردي
+  const posSideCandidates = Array.from(new Set([positionSide, 'BOTH', null]));
   let lastErr = null;
   let attemptedPayload = null;
 
@@ -406,10 +407,10 @@ async function placeOrder({ symbol, side, positionSide, quantity, reduceOnly = f
     const params = {
       symbol,
       side,
-      positionSide: ps,
       type: 'MARKET',
       quantity: formattedQty
     };
+    if (ps) params.positionSide = ps;
     if (reduceOnly) params.reduceOnly = 'true';
     attemptedPayload = params;
 
@@ -860,21 +861,6 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
       };
     }
 
-    if (spec.minQty > 0 && formattedQty < spec.minQty) {
-      holdOrSkipReason = `الكمية (${formattedQty}) أقل من الحد الأدنى للعقد (${spec.minQty}) على ${targetSymbol}`;
-      return {
-        result: {
-          ...decision,
-          symbol: targetSymbol,
-          leverage: chosenLeverage,
-          markPrice,
-          action: 'HOLD',
-          reason: holdOrSkipReason
-        },
-        diag: { ...baseDiag, holdOrSkipReason, bingxOrderError: null }
-      };
-    }
-
     try {
       const positionSide = decision.action === 'BUY' ? 'LONG' : 'SHORT';
       const orderSide = decision.action === 'BUY' ? 'BUY' : 'SELL';
@@ -1081,6 +1067,33 @@ app.get('/api/diagnostics', (req, res) => {
     },
     diagnostics: lastDiagnostics
   });
+});
+
+app.get('/api/contract-info', async (req, res) => {
+  try {
+    const sym = String(req.query.symbol || botState.activeSymbol || FALLBACK_SYMBOL).toUpperCase();
+    const data = await bingxRequest('GET', '/openApi/swap/v2/quote/contracts', {}, false);
+    const list = Array.isArray(data) ? data : [];
+    const found = list.find((c) => String(c.symbol).toUpperCase() === sym);
+
+    if (!found) {
+      return res.status(404).json({ ok: false, error: `العقد ${sym} غير موجود` });
+    }
+
+    res.json({
+      ok: true,
+      symbol: found.symbol,
+      status: found.status,
+      quantityPrecision: found.quantityPrecision,
+      pricePrecision: found.pricePrecision,
+      tradeMinQuantity: found.tradeMinQuantity,
+      minQty: found.minQty,
+      stepSize: found.stepSize,
+      raw: found
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
 });
 
 app.listen(PORT, () => {
