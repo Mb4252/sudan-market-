@@ -181,6 +181,17 @@ async function bingxRequest(method, endpoint, params = {}, signed = true) {
   return json.data ?? json;
 }
 
+async function getPositionMode() {
+  const data = await bingxRequest(
+    'GET',
+    '/openApi/swap/v1/positionSide/dual',
+    {}
+  );
+
+  return data?.dualSidePosition === true ||
+    String(data?.dualSidePosition).toLowerCase() === 'true';
+}
+
 async function getPlatformContracts() {
   const data = await bingxRequest('GET', '/openApi/swap/v2/quote/contracts', {}, false);
   const list = Array.isArray(data) ? data : [];
@@ -368,38 +379,30 @@ async function getAllOpenPositions(currentMarkPrice) {
     });
 }
 
-// ✅ إصلاح: في وضع التحوط، معامل side لضبط الرافعة المالية قد يحتاج إلى BOTH
 async function setLeverage(symbol, side, leverage) {
-  // جرّب BOTH أولاً (ccxt يستخدم هذه الطريقة)، إذا فشل استخدم LONG/SHORT التي تم تمريرها
-  try {
-    return await bingxRequest('POST', '/openApi/swap/v2/trade/leverage', {
-      symbol,
-      side: 'BOTH',
-      leverage
-    });
-  } catch (firstErr) {
-    // إذا فشل BOTH، جرّب side التي تم تمريرها (LONG/SHORT)
-    try {
-      return await bingxRequest('POST', '/openApi/swap/v2/trade/leverage', {
-        symbol,
-        side,
-        leverage
-      });
-    } catch (secondErr) {
-      throw new Error(`فشل ضبط الرافعة (BOTH: ${firstErr.message}; ${side}: ${secondErr.message})`);
-    }
+  if (!['BOTH', 'LONG', 'SHORT'].includes(side)) {
+    throw new Error(`وضع الرافعة غير صالح: ${side}`);
   }
+
+  return await bingxRequest(
+    'POST',
+    '/openApi/swap/v2/trade/leverage',
+    {
+      symbol,
+      side,
+      leverage: Number(leverage)
+    }
+  );
 }
 
-// ✅ وضع التحوط: يجب تمرير positionSide
 async function placeOrder({ symbol, side, positionSide, quantity, reduceOnly = false }) {
   const formattedQty = normalizeOrderQuantity(symbol, quantity);
   if (!Number.isFinite(formattedQty) || formattedQty <= 0) {
     throw new Error(`الكمية المحسوبة (${quantity}) بعد التقريب غير صالحة لفتح الأمر`);
   }
 
-  if (!positionSide || !['LONG', 'SHORT'].includes(positionSide)) {
-    throw new Error(`وضع التحوط يتطلب positionSide=LONG أو SHORT، القيمة الحالية: ${positionSide}`);
+  if (!positionSide || !['LONG', 'SHORT', 'BOTH'].includes(positionSide)) {
+    throw new Error(`وضع المركز غير صالح: ${positionSide}`);
   }
 
   const params = {
@@ -428,11 +431,9 @@ function calculateFullCapitalQuantity(availableBalance, leverage, price, safetyB
   return positionValueUSDT / price;
 }
 
-// ✅ إصلاح: 109400 هو خطأ في المعاملات وليس خطأ في الرصيد. هنا فقط نحدد أخطاء الرصيد الحقيقية
 function isInsufficientFundsError(errorMsg) {
   if (!errorMsg) return false;
   const msg = String(errorMsg).toLowerCase();
-  // فقط حدد أخطاء الرصيد/الهامش الحقيقية، لا تشمل 109400
   return (
     msg.includes('insufficient') ||
     msg.includes('not enough') ||
@@ -781,15 +782,24 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
       };
     }
 
-    const positionSide = decision.action === 'BUY' ? 'LONG' : 'SHORT';
+    let hedgeMode = false;
+    try {
+      hedgeMode = await getPositionMode();
+    } catch (modeErr) {
+      console.warn('تعذر جلب وضع المركز، سيتم الاعتماد على BOTH افتراضياً:', modeErr.message);
+    }
+
+    const positionSide = hedgeMode
+      ? (decision.action === 'BUY' ? 'LONG' : 'SHORT')
+      : 'BOTH';
     const orderSide = decision.action === 'BUY' ? 'BUY' : 'SELL';
+
     let lastLeverageError = null;
     let lastOrderError = null;
     let attemptedLev = chosenLeverage;
     let attemptedQty = formattedQty;
     let attemptedNotional = notionalUSDT;
 
-    // آلية التكيف مع الرافعة المالية: فقط عندما يكون هناك خطأ حقيقي في الرصيد، قم برفع الرافعة
     for (let lev = chosenLeverage; lev <= LEVERAGE_ADAPT_MAX; lev += LEVERAGE_ADAPT_STEP) {
       const qty = calculateFullCapitalQuantity(availableBalance, lev, markPrice, SAFETY_BUFFER);
       const normQty = normalizeOrderQuantity(targetSymbol, qty);
@@ -804,12 +814,21 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
       attemptedQty = normQty;
       attemptedNotional = ntl;
 
+      if (spec.minQty > 0 && normQty < spec.minQty) {
+        holdOrSkipReason = `الكمية أقل من الحد الأدنى للعقد: ${spec.minQty}`;
+        break;
+      }
+
+      if (spec.minNotional > 0 && ntl < spec.minNotional) {
+        holdOrSkipReason = `قيمة الصفقة ${ntl} أقل من الحد الأدنى ${spec.minNotional} USDT`;
+        break;
+      }
+
       try {
         await setLeverage(targetSymbol, positionSide, lev);
       } catch (levErr) {
         lastLeverageError = levErr.message;
         console.warn(`تنبيه ضبط الرافعة [${targetSymbol}] (${lev}x):`, levErr.message);
-        // لا تتوقف هنا، قد تكون الرافعة مضبوطة بالفعل
       }
 
       try {
@@ -820,7 +839,6 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           quantity: normQty
         });
 
-        // نجاح
         chosenLeverage = lev;
         formattedQty = normQty;
         notionalUSDT = ntl;
@@ -843,7 +861,6 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
       } catch (orderErr) {
         lastOrderError = orderErr.message;
 
-        // ✅ المفتاح: فقط عندما يكون هناك خطأ حقيقي في الرصيد، استمر في رفع الرافعة؛ وإلا توقف فوراً
         if (!isInsufficientFundsError(orderErr.message)) {
           holdOrSkipReason = `رفضت BingX تنفيذ أمر ${decision.action} على ${targetSymbol} (قيمة الصفقة ~${ntl} USDT): ${orderErr.message}`;
           return {
@@ -859,12 +876,16 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           };
         }
 
-        // خطأ رصيد حقيقي، جرب الرافعة التالية
-        console.log(`⚠️ رصيد غير كافٍ عند ${lev}x (${normQty} ≈ ${ntl} USDT)، جاري رفع الرافعة إلى ${lev + LEVERAGE_ADAPT_STEP}x...`);
+        console.log(
+          `⚠️ رصيد غير كافٍ عند ${lev}x (${normQty} ≈ ${ntl} USDT)، جاري رفع الرافعة إلى ${lev + LEVERAGE_ADAPT_STEP}x...`
+        );
       }
     }
 
-    holdOrSkipReason = `فشلت جميع محاولات فتح الصفقة حتى الرافعة ${LEVERAGE_ADAPT_MAX}x. آخر خطأ: ${lastOrderError || lastLeverageError || 'غير معروف'}`;
+    if (!holdOrSkipReason) {
+      holdOrSkipReason = `فشلت جميع محاولات فتح الصفقة حتى الرافعة ${LEVERAGE_ADAPT_MAX}x. آخر خطأ: ${lastOrderError || lastLeverageError || 'غير معروف'}`;
+    }
+
     return {
       result: {
         ...decision, symbol: targetSymbol, leverage: attemptedLev, markPrice,
