@@ -373,58 +373,44 @@ async function getAllOpenPositions(currentMarkPrice) {
     });
 }
 
+// ✅ [تعديل] وضع التحوط: تمرير side مباشرة كـ LONG/SHORT، دون تجربة BOTH أو حذفه
 async function setLeverage(symbol, side, leverage) {
-  const candidates = Array.from(new Set(['BOTH', side].filter(Boolean)));
-  let lastErr = null;
-
-  for (const s of candidates) {
-    try {
-      return await bingxRequest('POST', '/openApi/swap/v2/trade/leverage', {
-        symbol,
-        side: s,
-        leverage
-      });
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-
-  throw lastErr || new Error('تعذر ضبط الرافعة على BingX');
+  // side يجب أن يكون 'LONG' أو 'SHORT'
+  return await bingxRequest('POST', '/openApi/swap/v2/trade/leverage', {
+    symbol,
+    side, // في وضع التحوط، يجب تمرير LONG/SHORT
+    leverage
+  });
 }
 
+// ✅ [تعديل] وضع التحوط: إجبار تمرير positionSide، دون محاولة BOTH أو حذفه
 async function placeOrder({ symbol, side, positionSide, quantity, reduceOnly = false }) {
   const formattedQty = normalizeOrderQuantity(symbol, quantity);
   if (!Number.isFinite(formattedQty) || formattedQty <= 0) {
     throw new Error(`الكمية المحسوبة (${quantity}) بعد التقريب غير صالحة لفتح الأمر`);
   }
 
-  // تجربة صيغ positionSide المتوافقة مع وضع التحوط أو الاتجاه الفردي
-  const posSideCandidates = Array.from(new Set([positionSide, 'BOTH', null]));
-  let lastErr = null;
-  let attemptedPayload = null;
-
-  for (const ps of posSideCandidates) {
-    const params = {
-      symbol,
-      side,
-      type: 'MARKET',
-      quantity: formattedQty
-    };
-    if (ps) params.positionSide = ps;
-    if (reduceOnly) params.reduceOnly = 'true';
-    attemptedPayload = params;
-
-    try {
-      const data = await bingxRequest('POST', '/openApi/swap/v2/trade/order', params);
-      return { data, payload: params };
-    } catch (err) {
-      lastErr = new Error(`${err.message} | payload=${JSON.stringify(params)}`);
-    }
+  if (!positionSide || !['LONG', 'SHORT'].includes(positionSide)) {
+    throw new Error(`وضع التحوط يتطلب positionSide=LONG أو SHORT، القيمة الحالية: ${positionSide}`);
   }
 
-  const finalErr = lastErr || new Error('رفضت BingX إرسال الأمر');
-  finalErr.attemptedPayload = attemptedPayload;
-  throw finalErr;
+  const params = {
+    symbol,
+    side,
+    positionSide, // في وضع التحوط، يجب تمرير LONG/SHORT
+    type: 'MARKET',
+    quantity: formattedQty
+  };
+  if (reduceOnly) params.reduceOnly = 'true';
+
+  try {
+    const data = await bingxRequest('POST', '/openApi/swap/v2/trade/order', params);
+    return { data, payload: params };
+  } catch (err) {
+    const finalErr = new Error(`${err.message} | payload=${JSON.stringify(params)}`);
+    finalErr.attemptedPayload = params;
+    throw finalErr;
+  }
 }
 
 function calculateFullCapitalQuantity(availableBalance, leverage, price, safetyBuffer) {
@@ -763,6 +749,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
     }
 
     try {
+      // في وضع التحوط: إغلاق LONG يستخدم SELL، إغلاق SHORT يستخدم BUY
       const closeSide = posToClose.side === 'LONG' ? 'SELL' : 'BUY';
       const orderRes = await placeOrder({
         symbol: posToClose.symbol,
@@ -862,6 +849,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
     }
 
     try {
+      // في وضع التحوط: BUY -> LONG (فتح شراء)، SELL -> SHORT (فتح بيع)
       const positionSide = decision.action === 'BUY' ? 'LONG' : 'SHORT';
       const orderSide = decision.action === 'BUY' ? 'BUY' : 'SELL';
 
