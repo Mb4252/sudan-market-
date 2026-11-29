@@ -789,13 +789,30 @@ async function callOpenAICompatibleProvider({
     }
 
     if (response.status === 429) {
-      const retryAfterHeader = Number(response.headers.get('retry-after'));
+      const retryAfterValue = response.headers.get('retry-after');
+
+      let retryAfterMs = 0;
+
+      if (retryAfterValue) {
+        const seconds = Number(retryAfterValue);
+
+        if (Number.isFinite(seconds) && seconds > 0) {
+          retryAfterMs = seconds * 1000;
+        } else {
+          const retryDate = Date.parse(retryAfterValue);
+
+          if (Number.isFinite(retryDate)) {
+            retryAfterMs = Math.max(0, retryDate - Date.now());
+          }
+        }
+      }
+
       const waitMs = Math.max(
         30_000,
-        Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
-          ? retryAfterHeader * 1000
-          : RATE_LIMIT_BACKOFF_MS
+        retryAfterMs,
+        RATE_LIMIT_BACKOFF_MS
       );
+
       cooldownUntil[id] = Date.now() + waitMs;
       throw {
         retryableModel: false,
@@ -871,25 +888,43 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
 
   const providers = [
     {
-      id: 'mistral', label: 'Mistral',
-      url: 'https://api.mistral.ai/v1/chat/completions',
-      apiKey: MISTRAL_API_KEY, model: MISTRAL_MODEL, useJsonFormat: true
-    },
-    {
-      id: 'openrouter', label: 'OpenRouter',
-      url: 'https://openrouter.ai/api/v1/chat/completions',
-      apiKey: OPENROUTER_API_KEY, model: OPENROUTER_MODEL, useJsonFormat: false
-    },
-    {
-      id: 'groq', label: 'Groq',
+      id: 'groq',
+      label: 'Groq',
       url: 'https://api.groq.com/openai/v1/chat/completions',
-      apiKey: GROQ_API_KEY, model: GROQ_MODEL, useJsonFormat: true
+      apiKey: GROQ_API_KEY,
+      model: GROQ_MODEL,
+      useJsonFormat: true
+    },
+    {
+      id: 'mistral',
+      label: 'Mistral',
+      url: 'https://api.mistral.ai/v1/chat/completions',
+      apiKey: MISTRAL_API_KEY,
+      model: MISTRAL_MODEL,
+      useJsonFormat: true
+    },
+    {
+      id: 'openrouter',
+      label: 'OpenRouter',
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      apiKey: OPENROUTER_API_KEY,
+      model: OPENROUTER_MODEL,
+      useJsonFormat: false
     }
   ];
 
   const errors = [];
 
   for (const p of providers) {
+    const remaining = cooldownUntil[p.id] - Date.now();
+
+    if (remaining > 0) {
+      errors.push(
+        `${p.label}: متوقف مؤقتاً، المتبقي ${Math.ceil(remaining / 1000)} ثانية`
+      );
+      continue;
+    }
+
     try {
       const decision = await callOpenAICompatibleProvider({
         ...p, systemPrompt, userContent, availableSymbols
