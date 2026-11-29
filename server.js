@@ -17,8 +17,14 @@ const OPENROUTER_MODEL = process.env.OPENROUTER_MODEL || 'openrouter/free';
 const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.1-8b-instant';
 
 // مفاتيح BingX
-const BINGX_API_KEY = process.env.BINGX_API_KEY;
-const BINGX_API_SECRET = process.env.BINGX_API_SECRET;
+const BINGX_API_KEY = (process.env.BINGX_API_KEY || '').trim();
+
+const BINGX_API_SECRET = (
+  process.env.BINGX_API_SECRET ||
+  process.env.BINGX_SECRET_KEY ||
+  ''
+).trim();
+
 const BINGX_ENV = (process.env.BINGX_ENV || 'live').toLowerCase();
 
 // إعدادات التشغيل
@@ -121,74 +127,75 @@ function serializeBingXValue(value) {
   if (value !== null && typeof value === 'object') {
     return JSON.stringify(value);
   }
+
   return String(value);
 }
 
 function signBingXParams(params = {}) {
   const cleanParams = Object.entries(params)
-    .filter(([, value]) => value !== undefined && value !== null && value !== '')
+    .filter(([, value]) =>
+      value !== undefined && value !== null && value !== ''
+    )
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 
-  // التوقيع على القيم الأصلية دون URL encoding
   const canonical = cleanParams
-    .map(([key, value]) => `${key}=${serializeBingXValue(value)}`)
+    .map(([key, value]) =>
+      `${key}=${serializeBingXValue(value)}`
+    )
     .join('&');
 
   const signature = crypto
     .createHmac('sha256', BINGX_API_SECRET)
-    .update(canonical)
+    .update(canonical, 'utf8')
     .digest('hex');
 
   return { canonical, signature };
 }
 
 async function bingxRequest(method, endpoint, params = {}, signed = true) {
+  method = String(method).toUpperCase();
+
   const requestParams = { ...params };
 
   if (signed) {
+    if (!BINGX_API_KEY || !BINGX_API_SECRET) {
+      throw new Error('مفاتيح BingX غير مضبوطة في متغيرات Render');
+    }
+
     requestParams.timestamp = Date.now();
     requestParams.recvWindow = 5000;
   }
 
   const headers = {
-    'Content-Type': 'application/x-www-form-urlencoded',
     'X-SOURCE-KEY': 'BX-AI-SKILL'
   };
-
-  if (signed) {
-    headers['X-BX-APIKEY'] = BINGX_API_KEY;
-  }
 
   let url = `${BINGX_BASE_URL}${endpoint}`;
   let body;
 
   if (signed) {
+    headers['X-BX-APIKEY'] = BINGX_API_KEY;
+
     const { canonical, signature } = signBingXParams(requestParams);
 
+    // نفس النص الموقّع يُرسل كما هو دون إعادة ترتيبه أو ترميزه
+    const signedPayload = `${canonical}&signature=${signature}`;
+
     if (method === 'GET' || method === 'DELETE') {
-      const query = new URLSearchParams();
-
-      for (const [key, value] of Object.entries(requestParams)) {
-        query.append(key, serializeBingXValue(value));
-      }
-
-      query.append('signature', signature);
-      url += `?${query.toString()}`;
+      url += `?${signedPayload}`;
+    } else if (method === 'POST') {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      body = signedPayload;
     } else {
-      const form = new URLSearchParams();
-
-      for (const [key, value] of Object.entries(requestParams)) {
-        form.append(key, serializeBingXValue(value));
-      }
-
-      form.append('signature', signature);
-      body = form.toString();
+      throw new Error(`طريقة طلب BingX غير مدعومة: ${method}`);
     }
   } else if (Object.keys(requestParams).length) {
     const query = new URLSearchParams();
 
     for (const [key, value] of Object.entries(requestParams)) {
-      query.append(key, serializeBingXValue(value));
+      if (value !== undefined && value !== null) {
+        query.append(key, serializeBingXValue(value));
+      }
     }
 
     url += `?${query.toString()}`;
@@ -203,7 +210,9 @@ async function bingxRequest(method, endpoint, params = {}, signed = true) {
       ...(body !== undefined ? { body } : {})
     });
   } catch (error) {
-    throw new Error(`فشل الاتصال بـ BingX [${endpoint}]: ${error.message}`);
+    throw new Error(
+      `فشل الاتصال بـ BingX [${endpoint}]: ${error.message}`
+    );
   }
 
   const responseText = await response.text();
