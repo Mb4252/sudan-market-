@@ -11,26 +11,10 @@ const MISTRAL_API_KEY = process.env.MISTRAL_API_KEY;
 const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
 const GROQ_API_KEY = process.env.GROQ_API_KEY || process.env.AI_API_KEY;
 
-// النماذج الافتراضية وقوائم البدائل النصية لكل مزود
+// النماذج الافتراضية لكل مزود
 const MISTRAL_MODEL = process.env.MISTRAL_MODEL || 'mistral-small-latest';
 const OPENROUTER_MODEL = process.env.OPENROUTER_MODEL || 'openrouter/free';
 const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.1-8b-instant';
-
-const GROQ_CANDIDATE_MODELS = Array.from(
-  new Set(
-    [
-      GROQ_MODEL,
-      ...(process.env.GROQ_FALLBACK_MODELS || '')
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
-      'llama-3.3-70b-versatile',
-      'llama-3.1-8b-instant',
-      'qwen/qwen3-32b',
-      'gemma2-9b-it'
-    ].filter(Boolean)
-  )
-);
 
 // مفاتيح BingX - مضبوطة افتراضياً على التداول الحقيقي (live)
 const BINGX_API_KEY = process.env.BINGX_API_KEY;
@@ -78,7 +62,19 @@ const cooldownUntil = {
   groq: 0
 };
 
-// تخزين معلومات العقود (الحد الأدنى للكمية وخطوة الكمية)
+// حفظ أفضل موديل نجح فعلياً لكل مزود وتجنب الموديلات الفاشلة مؤقتاً
+const cachedWorkingModel = {
+  mistral: null,
+  openrouter: null,
+  groq: null
+};
+
+const badModelsCache = {
+  mistral: new Set(),
+  openrouter: new Set(),
+  groq: new Set()
+};
+
 const contractSpecsMap = new Map();
 
 let botState = {
@@ -368,7 +364,6 @@ async function setLeverage(symbol, side, leverage) {
   throw lastErr || new Error('تعذر ضبط الرافعة على BingX');
 }
 
-// إرسال الأمر مع دعم وضع الاتجاه الفردي (BOTH) والعودة للاتجاه المحدد عند وضع التحوط
 async function placeOrder({ symbol, side, positionSide, quantity, reduceOnly = false }) {
   const formattedQty = normalizeOrderQuantity(symbol, quantity);
   if (!Number.isFinite(formattedQty) || formattedQty <= 0) {
@@ -480,7 +475,6 @@ async function callOpenAICompatibleProvider({
   url,
   apiKey,
   model,
-  candidateModels = [],
   systemPrompt,
   userContent,
   availableSymbols,
@@ -521,12 +515,14 @@ async function callOpenAICompatibleProvider({
     });
   };
 
-  const modelsToTry = Array.from(new Set([model, ...candidateModels].filter(Boolean)));
-  let discoveredFetched = false;
+  // البدء بأفضل موديل ناجح محفوظ ثم الموديل المطلوب ثم جلب بديل واحد فقط إذا لزم
+  const initialCandidates = Array.from(
+    new Set([cachedWorkingModel[id], model].filter(Boolean))
+  ).filter((m) => !badModelsCache[id].has(m));
+
   let lastErrorMsg = '';
 
-  for (let i = 0; i < modelsToTry.length; i++) {
-    const targetModel = modelsToTry[i];
+  for (const targetModel of initialCandidates) {
     let response;
     try {
       response = await sendChatRequest(targetModel);
@@ -537,10 +533,12 @@ async function callOpenAICompatibleProvider({
 
     if (response.status === 429) {
       const retryAfterHeader = Number(response.headers.get('retry-after'));
-      const waitMs =
+      const waitMs = Math.max(
+        30_000,
         Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
           ? retryAfterHeader * 1000
-          : RATE_LIMIT_BACKOFF_MS;
+          : RATE_LIMIT_BACKOFF_MS
+      );
       cooldownUntil[id] = Date.now() + waitMs;
       throw new Error(`${label} 429 rate limit (انتظار ${Math.ceil(waitMs / 1000)} ثانية)`);
     }
@@ -548,6 +546,7 @@ async function callOpenAICompatibleProvider({
     if (response.ok) {
       const data = await response.json();
       const parsed = parseDecisionJson(data?.choices?.[0]?.message?.content, availableSymbols);
+      cachedWorkingModel[id] = targetModel;
       return {
         ...parsed,
         modelUsed: targetModel,
@@ -560,17 +559,9 @@ async function callOpenAICompatibleProvider({
     lastErrorMsg = `${label} error (${response.status}) [${targetModel}]: ${errText}`;
 
     if ([400, 403, 404].includes(response.status)) {
-      console.warn(
-        `[${label}] تعذر الموديل ${targetModel} (${response.status})، جاري تجربة بديل نصي...`
-      );
-      if (!discoveredFetched && i === modelsToTry.length - 1) {
-        discoveredFetched = true;
-        const discovered = await fetchAvailableChatModels(url, apiKey);
-        for (const dm of discovered) {
-          if (!modelsToTry.includes(dm)) {
-            modelsToTry.push(dm);
-          }
-        }
+      badModelsCache[id].add(targetModel);
+      if (cachedWorkingModel[id] === targetModel) {
+        cachedWorkingModel[id] = null;
       }
       continue;
     }
@@ -578,7 +569,49 @@ async function callOpenAICompatibleProvider({
     throw new Error(lastErrorMsg);
   }
 
-  throw new Error(lastErrorMsg || `فشلت جميع النماذج المتاحة لدى ${label}`);
+  // تجربة موديل نصي مكتشف واحد فقط حتى لا نضرب حد الطلبات
+  const discovered = (await fetchAvailableChatModels(url, apiKey)).filter(
+    (m) => !badModelsCache[id].has(m)
+  );
+  if (discovered.length > 0) {
+    const fallbackModel = discovered[0];
+    let response;
+    try {
+      response = await sendChatRequest(fallbackModel);
+    } catch (netErr) {
+      throw new Error(`${label} شبكة [${fallbackModel}]: ${netErr.message}`);
+    }
+
+    if (response.status === 429) {
+      const retryAfterHeader = Number(response.headers.get('retry-after'));
+      const waitMs = Math.max(
+        30_000,
+        Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
+          ? retryAfterHeader * 1000
+          : RATE_LIMIT_BACKOFF_MS
+      );
+      cooldownUntil[id] = Date.now() + waitMs;
+      throw new Error(`${label} 429 rate limit (انتظار ${Math.ceil(waitMs / 1000)} ثانية)`);
+    }
+
+    if (response.ok) {
+      const data = await response.json();
+      const parsed = parseDecisionJson(data?.choices?.[0]?.message?.content, availableSymbols);
+      cachedWorkingModel[id] = fallbackModel;
+      return {
+        ...parsed,
+        modelUsed: fallbackModel,
+        reason: `[${label}:${fallbackModel}] ${parsed.reason}`,
+        provider: id
+      };
+    }
+
+    const errText = await response.text();
+    badModelsCache[id].add(fallbackModel);
+    lastErrorMsg = `${label} error (${response.status}) [${fallbackModel}]: ${errText}`;
+  }
+
+  throw new Error(lastErrorMsg || `فشلت النماذج المتاحة لدى ${label}`);
 }
 
 // 1) Mistral -> 2) OpenRouter -> 3) Groq
@@ -599,7 +632,6 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
       url: 'https://api.mistral.ai/v1/chat/completions',
       apiKey: MISTRAL_API_KEY,
       model: MISTRAL_MODEL,
-      candidateModels: ['mistral-small-latest', 'open-mistral-nemo'],
       useJsonFormat: true
     },
     {
@@ -608,7 +640,6 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
       url: 'https://openrouter.ai/api/v1/chat/completions',
       apiKey: OPENROUTER_API_KEY,
       model: OPENROUTER_MODEL,
-      candidateModels: ['openrouter/free'],
       useJsonFormat: false
     },
     {
@@ -617,7 +648,6 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
       url: 'https://api.groq.com/openai/v1/chat/completions',
       apiKey: GROQ_API_KEY,
       model: GROQ_MODEL,
-      candidateModels: GROQ_CANDIDATE_MODELS,
       useJsonFormat: true
     }
   ];
