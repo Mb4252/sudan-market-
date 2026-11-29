@@ -11,23 +11,36 @@ const MISTRAL_API_KEY = process.env.MISTRAL_API_KEY;
 const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
 const GROQ_API_KEY = process.env.GROQ_API_KEY || process.env.AI_API_KEY;
 
-// النماذج الافتراضية لكل مزود
+// النماذج الافتراضية وقوائم البدائل النصية لكل مزود
 const MISTRAL_MODEL = process.env.MISTRAL_MODEL || 'mistral-small-latest';
 const OPENROUTER_MODEL = process.env.OPENROUTER_MODEL || 'openrouter/free';
 const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.1-8b-instant';
+
+const GROQ_CANDIDATE_MODELS = Array.from(
+  new Set(
+    [
+      GROQ_MODEL,
+      ...(process.env.GROQ_FALLBACK_MODELS || '').split(',').map((s) => s.trim()).filter(Boolean),
+      'llama-3.3-70b-versatile',
+      'llama-3.1-8b-instant',
+      'qwen/qwen3-32b',
+      'gemma2-9b-it'
+    ].filter(Boolean)
+  )
+);
 
 // مفاتيح BingX
 const BINGX_API_KEY = process.env.BINGX_API_KEY;
 const BINGX_API_SECRET = process.env.BINGX_API_SECRET;
 const BINGX_ENV = (process.env.BINGX_ENV || 'demo').toLowerCase();
 
-// إعدادات التشغيل والاصطياد السريع (بدون تقييد قائمة عملات أو رافعة في الكود)
+// إعدادات التشغيل والاصطياد السريع
 const FALLBACK_SYMBOL = process.env.SYMBOL || 'BTC-USDT';
 const TIMEFRAME = process.env.TIMEFRAME || '1m';
 const SCAN_CANDIDATES_LIMIT = Number(process.env.SCAN_CANDIDATES_LIMIT || 12);
 const SAFETY_BUFFER = Number(process.env.SAFETY_BUFFER || 0.02);
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 120_000);
-const RATE_LIMIT_BACKOFF_MS = Number(process.env.RATE_LIMIT_BACKOFF_MS || 90_000);
+const RATE_LIMIT_BACKOFF_MS = Number(process.env.RATE_LIMIT_BACKOFF_MS || 180_000);
 
 const BINGX_BASE_URL =
   BINGX_ENV === 'live'
@@ -125,18 +138,19 @@ async function bingxRequest(method, endpoint, params = {}, signed = true) {
   return json.data ?? json;
 }
 
-// جلب العقود المتاحة من المنصة ليختار منها الذكاء الاصطناعي بحرية
 async function getPlatformContracts() {
   const data = await bingxRequest('GET', '/openApi/swap/v2/quote/contracts', {}, false);
   const list = Array.isArray(data) ? data : [];
 
-  // تصفية العقود الفعالة (USDT perpetual إن أمكن مع الإبقاء على أي عقد نشط)
   const active = list.filter((c) => {
-    const statusOk = c.status === undefined || Number(c.status) === 1 || String(c.status).toUpperCase() === 'ACTIVE' || String(c.status).toUpperCase() === 'TRADING';
+    const statusOk =
+      c.status === undefined ||
+      Number(c.status) === 1 ||
+      String(c.status).toUpperCase() === 'ACTIVE' ||
+      String(c.status).toUpperCase() === 'TRADING';
     return Boolean(c.symbol) && statusOk;
   });
 
-  // ترتيب ذكي يعطي أولوية للأزواج الأكثر نشاطاً أو السريعة دون تقييد بقائمة ثابتة
   active.sort((a, b) => {
     const aUsdt = String(a.symbol).endsWith('-USDT') ? 1 : 0;
     const bUsdt = String(b.symbol).endsWith('-USDT') ? 1 : 0;
@@ -147,7 +161,6 @@ async function getPlatformContracts() {
   return active.slice(0, SCAN_CANDIDATES_LIMIT).map((c) => c.symbol);
 }
 
-// جلب الشموع وحساب تحليل كمي متقدم سريع للاصطياد (زخم، حجم، نطاق، ذيول)
 async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = 12) {
   const data = await bingxRequest(
     'GET',
@@ -199,9 +212,13 @@ async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = 1
   const lowerWick = Math.max(0, Math.min(last.open, last.close) - last.low);
   const wickImbalance = candleBody > 0 ? (upperWick - lowerWick) / (candleBody + 1e-9) : 0;
 
-  // درجة سرعة/زخم أولية لمساعدة التحليل المتقدم (دون إجبار القرار)
-  const scalpScore =
-    Number((Math.abs(mom1Pct) * 1.4 + Math.abs(mom3Pct) * 0.9 + Math.max(0, volSpike - 1) * 1.2).toFixed(3));
+  const scalpScore = Number(
+    (
+      Math.abs(mom1Pct) * 1.4 +
+      Math.abs(mom3Pct) * 0.9 +
+      Math.max(0, volSpike - 1) * 1.2
+    ).toFixed(3)
+  );
 
   return {
     symbol,
@@ -310,10 +327,8 @@ function parseDecisionJson(rawContent, availableSymbols = []) {
   const validActions = ['BUY', 'SELL', 'CLOSE', 'HOLD'];
   const action = validActions.includes(parsed.action) ? parsed.action : 'HOLD';
 
-  // اختيار العملة التي يراها النموذج من المنصة دون تقييد مسبق
   let chosenSymbol = parsed.symbol ? String(parsed.symbol).trim().toUpperCase() : null;
   if (chosenSymbol && availableSymbols.length > 0 && !availableSymbols.includes(chosenSymbol)) {
-    // إذا كتبها بدون شرطة مثلاً BTCUSDT نحاول مطابقتها مع عقود المنصة
     const normalized = chosenSymbol.replace('-', '');
     const matched = availableSymbols.find((s) => s.replace('-', '') === normalized);
     chosenSymbol = matched || availableSymbols[0];
@@ -321,7 +336,6 @@ function parseDecisionJson(rawContent, availableSymbols = []) {
     chosenSymbol = availableSymbols[0] || FALLBACK_SYMBOL;
   }
 
-  // الرافعة يختارها النموذج بحرية (رقم موجب حقيقي)
   const rawLev = Number(parsed.leverage);
   const leverage = Number.isFinite(rawLev) && rawLev >= 1 ? Math.round(rawLev) : null;
 
@@ -333,23 +347,41 @@ function parseDecisionJson(rawContent, availableSymbols = []) {
   };
 }
 
-async function fetchFirstAvailableModel(baseUrl, apiKey) {
+// التحقق من أن النموذج نصي للمحادثة وليس نموذج تصنيف أو صوت أو صور أو تضمين
+function isLikelyChatModel(id) {
+  if (!id) return false;
+  const lower = String(id).toLowerCase();
+  const blockedKeywords = [
+    'guard',
+    'prompt-guard',
+    'orpheus',
+    'whisper',
+    'embed',
+    'embedding',
+    'tts',
+    'audio',
+    'speech',
+    'vision',
+    'moderation',
+    'transcribe',
+    'safeguard',
+    'rerank'
+  ];
+  if (blockedKeywords.some((k) => lower.includes(k))) return false;
+
+  const preferredPrefixes = ['llama', 'qwen', 'gemma', 'mistral', 'deepseek', 'mixtral', 'gpt'];
+  return preferredPrefixes.some((p) => lower.includes(p));
+}
+
+async function fetchAvailableChatModels(baseUrl, apiKey) {
   const modelsUrl = baseUrl.replace('/chat/completions', '/models');
   const res = await fetch(modelsUrl, {
     headers: { Authorization: `Bearer ${apiKey}` }
   });
-  if (!res.ok) return null;
+  if (!res.ok) return [];
   const json = await res.json();
   const list = Array.isArray(json.data) ? json.data : [];
-  const valid = list.find(
-    (m) =>
-      m.id &&
-      !m.id.includes('whisper') &&
-      !m.id.includes('embed') &&
-      !m.id.includes('tts') &&
-      !m.id.includes('vision')
-  );
-  return valid ? valid.id : null;
+  return list.map((m) => m.id).filter(isLikelyChatModel);
 }
 
 async function callOpenAICompatibleProvider({
@@ -358,6 +390,7 @@ async function callOpenAICompatibleProvider({
   url,
   apiKey,
   model,
+  candidateModels = [],
   systemPrompt,
   userContent,
   availableSymbols,
@@ -373,7 +406,7 @@ async function callOpenAICompatibleProvider({
     throw new Error(`${label} في فترة انتظار (${remSec} ثانية)`);
   }
 
-  const attemptRequest = async (targetModel) => {
+  const sendChatRequest = async (targetModel) => {
     const body = {
       model: targetModel,
       temperature: 0.35,
@@ -398,43 +431,56 @@ async function callOpenAICompatibleProvider({
     });
   };
 
-  let activeModel = model;
-  let response = await attemptRequest(activeModel);
+  const modelsToTry = Array.from(new Set([model, ...candidateModels].filter(Boolean)));
+  let discoveredFetched = false;
+  let lastErrorMsg = '';
 
-  if (response.status === 400 || response.status === 404) {
-    const fallbackModel = await fetchFirstAvailableModel(url, apiKey);
-    if (fallbackModel && fallbackModel !== activeModel) {
-      console.log(
-        `[${label}] الموديل ${activeModel} غير متاح، تم التبديل تلقائياً إلى: ${fallbackModel}`
-      );
-      activeModel = fallbackModel;
-      response = await attemptRequest(activeModel);
+  for (let i = 0; i < modelsToTry.length; i++) {
+    const targetModel = modelsToTry[i];
+    const response = await sendChatRequest(targetModel);
+
+    if (response.status === 429) {
+      const retryAfterHeader = Number(response.headers.get('retry-after'));
+      const waitMs =
+        Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
+          ? retryAfterHeader * 1000
+          : RATE_LIMIT_BACKOFF_MS;
+      cooldownUntil[id] = Date.now() + waitMs;
+      throw new Error(`${label} 429 rate limit (انتظار ${Math.ceil(waitMs / 1000)} ثانية)`);
     }
-  }
 
-  if (response.status === 429) {
-    const retryAfterHeader = Number(response.headers.get('retry-after'));
-    const waitMs =
-      Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
-        ? retryAfterHeader * 1000
-        : RATE_LIMIT_BACKOFF_MS;
-    cooldownUntil[id] = Date.now() + waitMs;
-    throw new Error(`${label} 429 rate limit (انتظار ${Math.ceil(waitMs / 1000)} ثانية)`);
-  }
+    if (response.ok) {
+      const data = await response.json();
+      const parsed = parseDecisionJson(data?.choices?.[0]?.message?.content, availableSymbols);
+      return {
+        ...parsed,
+        reason: `[${label}:${targetModel}] ${parsed.reason}`,
+        provider: id
+      };
+    }
 
-  if (!response.ok) {
     const errText = await response.text();
-    throw new Error(`${label} error (${response.status}): ${errText}`);
+    lastErrorMsg = `${label} error (${response.status}) [${targetModel}]: ${errText}`;
+
+    // إذا فشل الموديل بسبب عدم توفره أو عدم قبول شروطه (400/403/404)، جرّب البدائل ثم اجلب نماذج المحادثة المتاحة
+    if ([400, 403, 404].includes(response.status)) {
+      console.warn(`[${label}] تعذر الموديل ${targetModel} (${response.status})، جاري تجربة بديل نصي...`);
+      if (!discoveredFetched && i === modelsToTry.length - 1) {
+        discoveredFetched = true;
+        const discovered = await fetchAvailableChatModels(url, apiKey);
+        for (const dm of discovered) {
+          if (!modelsToTry.includes(dm)) {
+            modelsToTry.push(dm);
+          }
+        }
+      }
+      continue;
+    }
+
+    throw new Error(lastErrorMsg);
   }
 
-  const data = await response.json();
-  const parsed = parseDecisionJson(data?.choices?.[0]?.message?.content, availableSymbols);
-
-  return {
-    ...parsed,
-    reason: `[${label}] ${parsed.reason}`,
-    provider: id
-  };
+  throw new Error(lastErrorMsg || `فشلت جميع النماذج المتاحة لدى ${label}`);
 }
 
 // 1) Mistral -> 2) OpenRouter -> 3) Groq
@@ -455,6 +501,7 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
       url: 'https://api.mistral.ai/v1/chat/completions',
       apiKey: MISTRAL_API_KEY,
       model: MISTRAL_MODEL,
+      candidateModels: ['mistral-small-latest', 'open-mistral-nemo'],
       useJsonFormat: true
     },
     {
@@ -463,6 +510,7 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
       url: 'https://openrouter.ai/api/v1/chat/completions',
       apiKey: OPENROUTER_API_KEY,
       model: OPENROUTER_MODEL,
+      candidateModels: ['openrouter/free'],
       useJsonFormat: false
     },
     {
@@ -471,6 +519,7 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
       url: 'https://api.groq.com/openai/v1/chat/completions',
       apiKey: GROQ_API_KEY,
       model: GROQ_MODEL,
+      candidateModels: GROQ_CANDIDATE_MODELS,
       useJsonFormat: true
     }
   ];
@@ -496,12 +545,12 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
 
 async function executeDecision(decision, { availableBalance, positions, marketMap }) {
   const targetSymbol = decision.symbol || FALLBACK_SYMBOL;
-  const targetMarket = marketMap.get(targetSymbol) || (await getAdvancedMarketAnalysis(targetSymbol));
+  const targetMarket =
+    marketMap.get(targetSymbol) || (await getAdvancedMarketAnalysis(targetSymbol));
   const markPrice = targetMarket.markPrice;
   const openPosOnTarget = positions.find((p) => p.symbol === targetSymbol) || null;
   const anyOpenPos = positions[0] || null;
 
-  // الرافعة يختارها الذكاء الاصطناعي؛ وإذا لم يرسل رقماً نستخدم رافعة سريعة افتراضية 10
   const chosenLeverage = decision.leverage || 10;
 
   if (decision.action === 'CLOSE') {
@@ -598,7 +647,6 @@ async function runBotCycle() {
     const availableBalance = await getAvailableBalance();
     let positions = await getAllOpenPositions(0);
 
-    // دمج أي عملة مفتوحة حالياً ضمن الفحص ليتمكن البوت من إغلاقها بسرعة إذا انعكس السوق
     const openSymbols = positions.map((p) => p.symbol);
     const symbolsToScan = Array.from(new Set([...openSymbols, ...platformSymbols])).slice(
       0,
@@ -624,7 +672,6 @@ async function runBotCycle() {
       throw new Error('لم يتمكن البوت من جلب بيانات أي عقد من المنصة');
     }
 
-    // ترتيب مبدئي حسب سرعة الحركة لتسهيل اختيار الفرص السريعة دون تقييد
     const sortedBySpeed = [...analyses].sort(
       (a, b) => (b.metrics?.scalpScore || 0) - (a.metrics?.scalpScore || 0)
     );
