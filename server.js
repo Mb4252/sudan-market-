@@ -87,12 +87,6 @@ const cachedWorkingModel = {
   groq: null
 };
 
-const badModelsCache = {
-  mistral: new Set(),
-  openrouter: new Set(),
-  groq: new Set()
-};
-
 const contractSpecsMap = new Map();
 const topGainersMap = new Map();
 
@@ -908,13 +902,17 @@ function parseDecisionJson(rawContent, availableSymbols = []) {
   const validActions = ['BUY', 'SELL', 'CLOSE', 'HOLD'];
   const action = validActions.includes(parsed.action) ? parsed.action : 'HOLD';
 
-  let chosenSymbol = parsed.symbol ? String(parsed.symbol).trim().toUpperCase() : null;
-  if (chosenSymbol && availableSymbols.length > 0 && !availableSymbols.includes(chosenSymbol)) {
-    const normalized = chosenSymbol.replace('-', '');
-    const matched = availableSymbols.find((s) => s.replace('-', '') === normalized);
-    chosenSymbol = matched || availableSymbols[0];
-  } else if (!chosenSymbol) {
-    chosenSymbol = availableSymbols[0] || FALLBACK_SYMBOL;
+  let chosenSymbol = parsed.symbol
+    ? String(parsed.symbol).trim().toUpperCase()
+    : null;
+
+  if (!chosenSymbol || !availableSymbols.includes(chosenSymbol)) {
+    return {
+      action: 'HOLD',
+      symbol: availableSymbols[0] || FALLBACK_SYMBOL,
+      leverage: 10,
+      reason: 'رفض القرار لأن رمز العملة غير موجود في قائمة المرشحين'
+    };
   }
 
   const spec = getContractSpec(chosenSymbol);
@@ -928,57 +926,34 @@ function parseDecisionJson(rawContent, availableSymbols = []) {
   };
 }
 
-function isLikelyChatModel(id) {
-  if (!id) return false;
-  const lower = String(id).toLowerCase();
-  const blockedKeywords = [
-    'guard', 'prompt-guard', 'orpheus', 'whisper', 'embed', 'embedding',
-    'tts', 'audio', 'speech', 'vision', 'moderation', 'transcribe',
-    'safeguard', 'rerank', 'gpt-oss'
-  ];
-  if (blockedKeywords.some((k) => lower.includes(k))) return false;
-
-  const preferredPrefixes = ['llama', 'qwen', 'gemma', 'mistral', 'deepseek', 'mixtral'];
-  return preferredPrefixes.some((p) => lower.includes(p));
-}
-
-async function fetchAvailableChatModels(baseUrl, apiKey) {
-  try {
-    const modelsUrl = baseUrl.replace('/chat/completions', '/models');
-    const res = await fetch(modelsUrl, {
-      headers: { Authorization: `Bearer ${apiKey}` }
-    });
-    if (!res.ok) return [];
-    const json = await res.json();
-    const list = Array.isArray(json.data) ? json.data : [];
-    return list.map((m) => m.id).filter(isLikelyChatModel);
-  } catch {
-    return [];
-  }
-}
-
 async function callOpenAICompatibleProvider({
-  id, label, url, apiKey, model, systemPrompt, userContent, availableSymbols, useJsonFormat = false
+  id, label, url, apiKey, model,
+  systemPrompt, userContent, availableSymbols,
+  useJsonFormat = false
 }) {
   if (!apiKey) throw new Error(`مفتاح ${label} غير مضبوط`);
 
   const now = Date.now();
+
   if (now < cooldownUntil[id]) {
     const remSec = Math.ceil((cooldownUntil[id] - now) / 1000);
     throw new Error(`${label} في فترة انتظار (${remSec} ثانية)`);
   }
 
-  const sendChatRequest = async (targetModel, jsonMode) => {
+  const sendRequest = async (targetModel, jsonMode) => {
     const body = {
       model: targetModel,
-      temperature: 0.25,
-      max_tokens: 200,
+      temperature: 0.15,
+      max_tokens: 180,
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userContent }
       ]
     };
-    if (jsonMode) body.response_format = { type: 'json_object' };
+
+    if (jsonMode) {
+      body.response_format = { type: 'json_object' };
+    }
 
     return fetch(url, {
       method: 'POST',
@@ -986,137 +961,122 @@ async function callOpenAICompatibleProvider({
         'Content-Type': 'application/json',
         Authorization: `Bearer ${apiKey}`
       },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(30000)
     });
   };
 
-  async function trySingleModel(targetModel) {
-    let response;
-    try {
-      response = await sendChatRequest(targetModel, useJsonFormat);
-    } catch (netErr) {
-      throw { retryableModel: true, message: `${label} شبكة [${targetModel}]: ${netErr.message}` };
-    }
+  let response;
 
-    if (!response.ok && response.status === 400 && useJsonFormat) {
-      const firstErr = await response.text();
-      if (firstErr.includes('json_validate_failed') || firstErr.includes('response_format')) {
-        try {
-          response = await sendChatRequest(targetModel, false);
-        } catch (netErr) {
-          throw { retryableModel: true, message: `${label} شبكة [${targetModel}]: ${netErr.message}` };
-        }
-      } else {
-        throw { retryableModel: true, message: `${label} error (400) [${targetModel}]: ${firstErr}` };
-      }
-    }
+  try {
+    response = await sendRequest(model, useJsonFormat);
+  } catch (err) {
+    throw new Error(`${label} فشل الاتصال: ${err.message}`);
+  }
 
+  if (!response.ok) {
+    const errorText = await response.text();
+
+    // تجاوز حد الطلبات
     if (response.status === 429) {
-      const retryAfterHeader = Number(response.headers.get('retry-after'));
+      const retryAfter = Number(response.headers.get('retry-after'));
+
       const waitMs = Math.max(
-        30_000,
-        Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
-          ? retryAfterHeader * 1000
+        60000,
+        Number.isFinite(retryAfter) && retryAfter > 0
+          ? retryAfter * 1000
           : RATE_LIMIT_BACKOFF_MS
       );
+
       cooldownUntil[id] = Date.now() + waitMs;
-      throw {
-        retryableModel: false,
-        message: `${label} 429 rate limit (انتظار ${Math.ceil(waitMs / 1000)} ثانية)`
-      };
+
+      throw new Error(
+        `${label} 429 rate limit (انتظار ${Math.ceil(waitMs / 1000)} ثانية)`
+      );
     }
 
-    if (!response.ok) {
-      const errText = await response.text();
-      throw {
-        retryableModel: [400, 403, 404].includes(response.status),
-        message: `${label} error (${response.status}) [${targetModel}]: ${errText}`
-      };
+    // تجاوز حد الرموز المسموح بها
+    if (
+      response.status === 413 ||
+      errorText.toLowerCase().includes('input tokens per minute') ||
+      errorText.toLowerCase().includes('itpm')
+    ) {
+      const waitMs = Math.max(
+        RATE_LIMIT_BACKOFF_MS,
+        180000
+      );
+
+      cooldownUntil[id] = Date.now() + waitMs;
+
+      throw new Error(
+        `${label} تجاوز حد الرموز 413، تم إيقاف المحاولات لمدة ${Math.ceil(waitMs / 1000)} ثانية`
+      );
     }
 
-    const data = await response.json();
-    const parsed = parseDecisionJson(data?.choices?.[0]?.message?.content, availableSymbols);
-    cachedWorkingModel[id] = targetModel;
-    return {
-      ...parsed,
-      modelUsed: targetModel,
-      reason: `[${label}:${targetModel}] ${parsed.reason}`,
-      provider: id
-    };
+    throw new Error(
+      `${label} error (${response.status}) [${model}]: ${errorText.slice(0, 700)}`
+    );
   }
 
-  const initialCandidates = Array.from(
-    new Set([cachedWorkingModel[id], model].filter(Boolean))
-  ).filter((m) => !badModelsCache[id].has(m));
+  const data = await response.json();
 
-  let lastErrorMsg = '';
+  const content = data?.choices?.[0]?.message?.content;
 
-  for (const targetModel of initialCandidates) {
-    try {
-      return await trySingleModel(targetModel);
-    } catch (errObj) {
-      lastErrorMsg = errObj.message || String(errObj);
-      if (errObj.retryableModel) {
-        badModelsCache[id].add(targetModel);
-        if (cachedWorkingModel[id] === targetModel) cachedWorkingModel[id] = null;
-        continue;
-      }
-      throw new Error(lastErrorMsg);
-    }
+  if (!content) {
+    throw new Error(`${label}: لم يرجع النموذج محتوى صالحاً`);
   }
 
-  const discovered = (await fetchAvailableChatModels(url, apiKey)).filter(
-    (m) => !badModelsCache[id].has(m)
-  );
-  if (discovered.length > 0) {
-    const fallbackModel = discovered[0];
-    try {
-      return await trySingleModel(fallbackModel);
-    } catch (errObj) {
-      badModelsCache[id].add(fallbackModel);
-      lastErrorMsg = errObj.message || String(errObj);
-      if (!errObj.retryableModel) throw new Error(lastErrorMsg);
-    }
-  }
+  const parsed = parseDecisionJson(content, availableSymbols);
 
-  throw new Error(lastErrorMsg || `فشلت النماذج المتاحة لدى ${label}`);
+  cachedWorkingModel[id] = model;
+
+  return {
+    ...parsed,
+    modelUsed: model,
+    reason: `[${label}:${model}] ${parsed.reason}`,
+    provider: id
+  };
 }
 
 async function askAIWithTripleFallback(payload, availableSymbols) {
-  const systemPrompt = `أنت محلل كمي ومتداول عقود آجلة محترف على BingX.
+  const systemPrompt = `
+You are a quantitative USDT futures scalping analyst.
 
-مهمتك تحليل أفضل العملات المرشحة في سوق USDT Futures عبر مقارنة الإطار الزمني الأساسي (tf) مع الإطار الزمني الأعلى (htf) واختيار أفضل فرصة سكالبينج واحدة فقط.
+Analyze the supplied candidates and select at most ONE trade.
 
-لكل عملة تتوفر البيانات التالية:
-- ترتيب ونسبة ارتفاع 24 ساعة وحجم التداول بالدولار.
-- الحد الأقصى المسموح للرافعة على العملة (maxLeverage).
-- مؤشرات الفريم الأساسي: RSI، EMA trend، VWAP، ATR، الزخم خلال شمعة وثلاث شمعات، قفزة حجم التداول، موقع السعر في النطاق، اختلال الذيول.
-- مؤشرات الفريم الأعلى: htfBias، htfEma، htfVwap، htfRsi، htfMom3Pct.
-- درجة السكالبينج (scalpScore).
+Rules:
+1. BUY only if htfBias is HTF_BULLISH.
+2. SELL only if htfBias is HTF_BEARISH.
+3. Never trade against the higher timeframe.
+4. Avoid BUY when RSI >= 75 or rangePosition > 0.88.
+5. Avoid SELL when RSI <= 25 or rangePosition < 0.12.
+6. Consider momentum, EMA, VWAP, volume, ATR and liquidity.
+7. Do not select a symbol outside the candidates list.
+8. If signals conflict or are weak, return HOLD.
+9. Do not force a trade.
+10. Return valid JSON only.
 
-شروط الدخول وقواعد التحليل:
-
-1. افحص جميع العملات المرشحة ولا تختَر العملة الأولى تلقائياً، ولا تعتمد على ارتفاع 24 ساعة وحده.
-2. تأكيد الفريم الأعلى الصارم: يُسمح بـ BUY فقط عندما يكون htfBias هو HTF_BULLISH، ويُسمح بـ SELL فقط عندما يكون htfBias هو HTF_BEARISH. إذا لم يتحقق التطابق الصريح مع الفريم الأعلى فأعد HOLD.
-3. شروط دخول BUY الواضحة: زخم إيجابي أو تماسك داعم مع HTF_BULLISH، وتجنّب الشراء إذا كان RSI أكبر من أو يساوي 75 أو السعر قريباً جداً من أعلى النطاق (rangePosition أكبر من 0.88) مع ذيل علوي طويل يظهر إنهاكاً.
-4. شروط دخول SELL الواضحة: زخم هبوطي أو ضعف واضح مع HTF_BEARISH، وتجنّب البيع إذا كان RSI أقل من أو يساوي 25 أو السعر قريباً جداً من أدنى النطاق (rangePosition أقل من 0.12).
-5. السيولة والتذبذب: تجنب العملات ذات السيولة الضعيفة أو التذبذب المفرط غير المنضبط إذا كانت الإشارة ضعيفة.
-6. المراكز المفتوحة: افحص openPos وتجنب فتح مركز مكرر على العملة نفسها.
-7. الانضباط: إذا تضاربت الإشارات أو كانت الفرصة ضعيفة أو غير واضحة، أعد HOLD ولا تجبر صفقة.
-8. اختر فرصة واحدة فقط ورمزاً موجوداً في قائمة candidates فقط.
-9. اختر رافعة 10x أو أكبر حسب قوة الفرصة والحد الأقصى المتاح للعملة (maxLeverage).
-10. لا تختر CLOSE إلا عند وجود سبب فني واضح، مع مراعاة قواعد إدارة المخاطر.
-
-أعد JSON فقط:
-
+Required JSON:
 {
-  "symbol": "اسم العملة",
-  "action": "BUY أو SELL أو CLOSE أو HOLD",
+  "symbol": "EXACT-SYMBOL",
+  "action": "BUY",
   "leverage": 10,
-  "reason": "شرح مختصر يوضح توافق الفريم الأساسي والفريم الأعلى وسبب القرار"
-}`;
+  "reason": "Short explanation"
+}
+`;
 
-  const userContent = JSON.stringify(payload);
+  const compactPayload = {
+    tf: payload.tf,
+    htf: payload.htf,
+    openPos: payload.openPos || [],
+    candidates: (payload.candidates || []).slice(0, 5)
+  };
+
+  const userContent = JSON.stringify(compactPayload);
+
+  console.log(
+    `AI request: ${userContent.length} characters | ${compactPayload.candidates.length} candidates`
+  );
 
   const providers = [
     {
@@ -1148,6 +1108,17 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
   const errors = [];
 
   for (const p of providers) {
+    if (!p.apiKey) continue;
+
+    if (Date.now() < cooldownUntil[p.id]) {
+      const remaining = Math.ceil(
+        (cooldownUntil[p.id] - Date.now()) / 1000
+      );
+
+      errors.push(`${p.label} في الانتظار ${remaining} ثانية`);
+      continue;
+    }
+
     try {
       const decision = await callOpenAICompatibleProvider({
         ...p,
@@ -1155,14 +1126,43 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
         userContent,
         availableSymbols
       });
-      return { decision, aiErrors: errors };
+
+      console.log(
+        `AI SUCCESS: ${decision.provider} | ${decision.modelUsed} | ${decision.action} | ${decision.symbol}`
+      );
+
+      return {
+        decision,
+        aiErrors: errors
+      };
     } catch (err) {
       errors.push(err.message);
-      console.warn(`تعذر ${p.label}، جاري الانتقال للمزود التالي:`, err.message);
+
+      console.warn(
+        `تعذر ${p.label}:`,
+        err.message
+      );
     }
   }
 
-  throw new Error(`تعذرت جميع مزودات الذكاء الاصطناعي الثلاثة: ${errors.join(' | ')}`);
+  // لا تفتح صفقة إذا فشلت جميع المزودات
+  const safeSymbol = availableSymbols[0] || FALLBACK_SYMBOL;
+
+  console.warn(
+    'جميع مزودات الذكاء الاصطناعي غير متاحة. القرار HOLD.'
+  );
+
+  return {
+    decision: {
+      action: 'HOLD',
+      symbol: safeSymbol,
+      leverage: 10,
+      reason: 'تعذر الحصول على تحليل صالح من جميع مزودات الذكاء الاصطناعي',
+      provider: null,
+      modelUsed: null
+    },
+    aiErrors: errors
+  };
 }
 
 async function executeDecision(decision, { availableBalance, positions, marketMap, hedgeMode }) {
@@ -1599,7 +1599,7 @@ async function runBotCycle() {
         minProfitPct: MIN_PROFIT_PCT,
         minLeverage: 10,
         maxLeverage: LEVERAGE_ADAPT_MAX,
-        bal: Number(availableBalance.toFixed(2)),
+        bal: Number(availableBalance.toFixed(8)),
         openPos: positions.map((p) => ({
           sym: p.symbol,
           side: p.side,
