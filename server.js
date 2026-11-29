@@ -51,7 +51,9 @@ const BINGX_BASE_URL =
     : 'https://open-api.bingx.com';
 
 if (!BINGX_API_KEY || !BINGX_API_SECRET) {
-  console.error('خطأ: يجب ضبط BINGX_API_KEY و BINGX_API_SECRET الخاصة بالحساب الحقيقي في متغيرات البيئة.');
+  console.error(
+    'خطأ: يجب ضبط BINGX_API_KEY و BINGX_API_SECRET الخاصة بالحساب الحقيقي في متغيرات البيئة.'
+  );
   process.exit(1);
 }
 
@@ -62,7 +64,6 @@ if (!MISTRAL_API_KEY && !OPENROUTER_API_KEY && !GROQ_API_KEY) {
   process.exit(1);
 }
 
-// معالجة الأخطاء غير الملتقطة على مستوى العملية لضمان استقرار الخادم
 process.on('unhandledRejection', (reason) => {
   console.error('Unhandled Rejection:', reason);
 });
@@ -76,6 +77,9 @@ const cooldownUntil = {
   openrouter: 0,
   groq: 0
 };
+
+// تخزين معلومات العقود (الحد الأدنى للكمية وخطوة الكمية)
+const contractSpecsMap = new Map();
 
 let botState = {
   env: BINGX_ENV,
@@ -177,6 +181,15 @@ async function getPlatformContracts() {
   const data = await bingxRequest('GET', '/openApi/swap/v2/quote/contracts', {}, false);
   const list = Array.isArray(data) ? data : [];
 
+  for (const c of list) {
+    if (c.symbol) {
+      contractSpecsMap.set(c.symbol, {
+        minQty: Number(c.tradeMinQuantity || c.minQty || 0),
+        stepSize: Number(c.stepSize || c.quantityPrecision || 0)
+      });
+    }
+  }
+
   const active = list.filter((c) => {
     const statusOk =
       c.status === undefined ||
@@ -194,6 +207,21 @@ async function getPlatformContracts() {
   });
 
   return active.slice(0, SCAN_CANDIDATES_LIMIT).map((c) => c.symbol);
+}
+
+function normalizeOrderQuantity(symbol, rawQty) {
+  const qty = Number(rawQty);
+  if (!Number.isFinite(qty) || qty <= 0) return 0;
+
+  const spec = contractSpecsMap.get(symbol);
+  if (spec && spec.stepSize > 0 && spec.stepSize < 1) {
+    const step = spec.stepSize;
+    const floored = Math.floor(qty / step) * step;
+    const decimals = Math.max(0, Math.min(8, String(step).split('.')[1]?.length || 4));
+    return Number(floored.toFixed(decimals));
+  }
+
+  return Number(qty.toFixed(4));
 }
 
 async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = 12) {
@@ -321,7 +349,6 @@ async function getAllOpenPositions(currentMarkPrice) {
     });
 }
 
-// ضبط الرافعة مع دعم BOTH في وضع الاتجاه الفردي والعودة للاتجاه المحدد عند الحاجة
 async function setLeverage(symbol, side, leverage) {
   const candidates = Array.from(new Set(['BOTH', side].filter(Boolean)));
   let lastErr = null;
@@ -341,22 +368,34 @@ async function setLeverage(symbol, side, leverage) {
   throw lastErr || new Error('تعذر ضبط الرافعة على BingX');
 }
 
+// إرسال الأمر مع دعم وضع الاتجاه الفردي (BOTH) والعودة للاتجاه المحدد عند وضع التحوط
 async function placeOrder({ symbol, side, positionSide, quantity, reduceOnly = false }) {
-  const formattedQty = Number(Number(quantity).toFixed(4));
+  const formattedQty = normalizeOrderQuantity(symbol, quantity);
   if (!Number.isFinite(formattedQty) || formattedQty <= 0) {
-    throw new Error(`الكمية المرسلة غير صالحة للأمر: ${quantity}`);
+    throw new Error(`الكمية المحسوبة (${quantity}) بعد التقريب غير صالحة لفتح الأمر`);
   }
 
-  const params = {
-    symbol,
-    side,
-    positionSide,
-    type: 'MARKET',
-    quantity: formattedQty
-  };
-  if (reduceOnly) params.reduceOnly = 'true';
+  const posSideCandidates = Array.from(new Set(['BOTH', positionSide].filter(Boolean)));
+  let lastErr = null;
 
-  return bingxRequest('POST', '/openApi/swap/v2/trade/order', params);
+  for (const ps of posSideCandidates) {
+    try {
+      const params = {
+        symbol,
+        side,
+        positionSide: ps,
+        type: 'MARKET',
+        quantity: formattedQty
+      };
+      if (reduceOnly) params.reduceOnly = 'true';
+
+      return await bingxRequest('POST', '/openApi/swap/v2/trade/order', params);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  throw lastErr || new Error('رفضت BingX إرسال الأمر');
 }
 
 function calculateFullCapitalQuantity(availableBalance, leverage, price, safetyBuffer) {
@@ -612,12 +651,13 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
   const anyOpenPos = positions[0] || null;
 
   const chosenLeverage = decision.leverage || 10;
-  const calculatedQty = calculateFullCapitalQuantity(
+  const rawQty = calculateFullCapitalQuantity(
     availableBalance,
     chosenLeverage,
     markPrice,
     SAFETY_BUFFER
   );
+  const formattedQty = normalizeOrderQuantity(targetSymbol, rawQty);
 
   let holdOrSkipReason = null;
   let bingxOrderError = null;
@@ -636,7 +676,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           reason: `${decision.reason} | ${holdOrSkipReason}`
         },
         diag: {
-          calculatedQty,
+          calculatedQty: formattedQty,
           holdOrSkipReason,
           bingxOrderError
         }
@@ -701,7 +741,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           reason: `${holdOrSkipReason}؛ انتظر CLOSE أولاً للخروج السريع أو عكس الاتجاه`
         },
         diag: {
-          calculatedQty,
+          calculatedQty: formattedQty,
           holdOrSkipReason,
           bingxOrderError: null
         }
@@ -720,15 +760,15 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           reason: holdOrSkipReason
         },
         diag: {
-          calculatedQty,
+          calculatedQty: formattedQty,
           holdOrSkipReason,
           bingxOrderError: null
         }
       };
     }
 
-    if (calculatedQty <= 0 || markPrice <= 0) {
-      holdOrSkipReason = `الكمية المحسوبة (${calculatedQty}) أو السعر (${markPrice}) غير صالح لفتح الصفقة`;
+    if (formattedQty <= 0 || markPrice <= 0) {
+      holdOrSkipReason = `الكمية المحسوبة (${formattedQty}) أو السعر (${markPrice}) غير صالح لفتح الصفقة`;
       return {
         result: {
           ...decision,
@@ -739,7 +779,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           reason: holdOrSkipReason
         },
         diag: {
-          calculatedQty,
+          calculatedQty: formattedQty,
           holdOrSkipReason,
           bingxOrderError: null
         }
@@ -760,7 +800,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
         symbol: targetSymbol,
         side: orderSide,
         positionSide,
-        quantity: calculatedQty
+        quantity: formattedQty
       });
 
       return {
@@ -771,7 +811,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           markPrice
         },
         diag: {
-          calculatedQty,
+          calculatedQty: formattedQty,
           holdOrSkipReason: null,
           bingxOrderError: null
         }
@@ -789,7 +829,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           reason: `${decision.reason} | ${holdOrSkipReason}`
         },
         diag: {
-          calculatedQty,
+          calculatedQty: formattedQty,
           holdOrSkipReason,
           bingxOrderError
         }
@@ -807,7 +847,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
       action: 'HOLD'
     },
     diag: {
-      calculatedQty,
+      calculatedQty: formattedQty,
       holdOrSkipReason,
       bingxOrderError: null
     }
