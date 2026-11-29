@@ -43,7 +43,7 @@ const ALLOW_NO_LOSS_SELL = String(process.env.ALLOW_NO_LOSS_SELL || 'true').toLo
 
 // إعدادات التكيف مع الرافعة المالية
 const LEVERAGE_ADAPT_STEP = Math.max(1, Number(process.env.LEVERAGE_ADAPT_STEP || 5));
-const LEVERAGE_ADAPT_MAX = Math.max(1, Number(process.env.LEVERAGE_ADAPT_MAX || 50));
+const LEVERAGE_ADAPT_MAX = Math.max(10, Number(process.env.LEVERAGE_ADAPT_MAX || 50));
 
 const BINGX_BASE_URL =
   BINGX_ENV === 'demo'
@@ -130,12 +130,21 @@ let lastDiagnostics = {
   aiErrors: []
 };
 
-function adaptLeverage(rawLeverage) {
+function adaptLeverage(rawLeverage, symbolMaxLeverage = LEVERAGE_ADAPT_MAX) {
+  const effectiveMax = Math.max(
+    10,
+    Math.min(
+      LEVERAGE_ADAPT_MAX,
+      Number.isFinite(Number(symbolMaxLeverage)) && Number(symbolMaxLeverage) > 0
+        ? Number(symbolMaxLeverage)
+        : LEVERAGE_ADAPT_MAX
+    )
+  );
   const num = Number(rawLeverage);
-  if (!Number.isFinite(num) || num < 1) return Math.min(10, LEVERAGE_ADAPT_MAX);
+  if (!Number.isFinite(num) || num < 10) return Math.min(10, effectiveMax);
   const stepped = Math.round(num / LEVERAGE_ADAPT_STEP) * LEVERAGE_ADAPT_STEP;
-  const clampedStep = Math.max(1, stepped);
-  return Math.min(clampedStep, LEVERAGE_ADAPT_MAX);
+  const clampedStep = Math.max(10, stepped);
+  return Math.min(clampedStep, effectiveMax);
 }
 
 function serializeBingXValue(value) {
@@ -265,6 +274,13 @@ async function getPlatformContracts() {
 
     const precision = Number(c.quantityPrecision);
     const stepSize = Number(c.stepSize || 0);
+    const rawMaxLev = Number(
+      c.maxLongLeverage ?? c.maxLeverage ?? c.leverageMax ?? LEVERAGE_ADAPT_MAX
+    );
+    const maxLeverage =
+      Number.isFinite(rawMaxLev) && rawMaxLev >= 10
+        ? Math.min(rawMaxLev, LEVERAGE_ADAPT_MAX)
+        : LEVERAGE_ADAPT_MAX;
 
     contractSpecsMap.set(c.symbol, {
       minQty: Number(c.tradeMinQuantity || c.minQty || 0),
@@ -272,6 +288,7 @@ async function getPlatformContracts() {
       stepSize: Number.isFinite(stepSize) ? stepSize : 0,
       quantityPrecision:
         Number.isInteger(precision) && precision >= 0 ? precision : null,
+      maxLeverage,
       status: c.status,
       raw: c
     });
@@ -363,6 +380,7 @@ function getContractSpec(symbol) {
       minNotional: 0,
       stepSize: 0,
       quantityPrecision: null,
+      maxLeverage: LEVERAGE_ADAPT_MAX,
       status: null,
       raw: null
     }
@@ -677,7 +695,8 @@ function canClosePositionWithoutLoss(pos) {
 
 async function setLeverage(symbol, side, leverage, hedgeMode) {
   const correctSide = hedgeMode ? side : 'BOTH';
-  const lev = adaptLeverage(leverage);
+  const spec = getContractSpec(symbol);
+  const lev = adaptLeverage(leverage, spec.maxLeverage);
 
   const result = await bingxRequest('POST', '/openApi/swap/v2/trade/leverage', {
     symbol,
@@ -771,8 +790,8 @@ function parseDecisionJson(rawContent, availableSymbols = []) {
     chosenSymbol = availableSymbols[0] || FALLBACK_SYMBOL;
   }
 
-  const clampedRawLev = Math.min(10, Number(parsed.leverage) || 5);
-  const leverage = adaptLeverage(clampedRawLev);
+  const spec = getContractSpec(chosenSymbol);
+  const leverage = adaptLeverage(parsed.leverage, spec.maxLeverage);
 
   return {
     action,
@@ -945,6 +964,7 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
 - ترتيب ارتفاع العملة خلال 24 ساعة.
 - نسبة ارتفاعها خلال 24 ساعة.
 - حجم التداول بالدولار.
+- الحد الأقصى المسموح للرافعة على العملة (maxLeverage).
 - RSI.
 - EMA trend.
 - VWAP.
@@ -968,7 +988,7 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
 9. إذا لم توجد فرصة واضحة، أعد HOLD.
 10. اختر فرصة واحدة فقط في كل دورة.
 11. لا تختر رمزاً غير موجود في قائمة candidates.
-12. لا تقترح رافعة أكبر من 10x.
+12. اختر رافعة 10x أو أكبر حسب قوة الفرصة والحد الأقصى المتاح للعملة (maxLeverage).
 13. لا تختر CLOSE إلا عند وجود سبب فني واضح، مع مراعاة قواعد إدارة المخاطر.
 
 أعد JSON فقط:
@@ -976,7 +996,7 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
 {
   "symbol": "اسم العملة",
   "action": "BUY أو SELL أو CLOSE أو HOLD",
-  "leverage": 5,
+  "leverage": 10,
   "reason": "شرح مختصر للتحليل وسبب الاختيار"
 }`;
 
@@ -1038,7 +1058,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
   const anyOpenPos = positions[0] || null;
 
   const spec = getContractSpec(targetSymbol);
-  const chosenLeverage = adaptLeverage(decision.leverage);
+  const chosenLeverage = adaptLeverage(decision.leverage, spec.maxLeverage);
   const rawQty = calculateFullCapitalQuantity(
     availableBalance,
     chosenLeverage,
@@ -1375,6 +1395,7 @@ async function runBotCycle() {
       sym: a.symbol,
       px: a.markPrice,
       gain24h: a.gain24h,
+      maxLeverage: getContractSpec(a.symbol).maxLeverage,
       m: a.metrics,
       k: a.candles
     }));
@@ -1388,6 +1409,7 @@ async function runBotCycle() {
       symbol: c.sym,
       price: c.px,
       gain24h: c.gain24h,
+      maxLeverage: c.maxLeverage,
       scalpScore: c.m?.scalpScore,
       metrics: {
         rsi: c.m?.rsi,
@@ -1408,7 +1430,8 @@ async function runBotCycle() {
         env: BINGX_ENV,
         tf: TIMEFRAME,
         minProfitPct: MIN_PROFIT_PCT,
-        maxLeverage: Math.min(10, LEVERAGE_ADAPT_MAX),
+        minLeverage: 10,
+        maxLeverage: LEVERAGE_ADAPT_MAX,
         bal: Number(availableBalance.toFixed(2)),
         openPos: positions.map((p) => ({
           sym: p.symbol,
@@ -1536,6 +1559,7 @@ app.get('/api/contract-info', async (req, res) => {
       tradeMinQuantity: contract.tradeMinQuantity,
       stepSize: spec.stepSize,
       minNotional: spec.minNotional,
+      maxLeverage: spec.maxLeverage,
       raw: contract
     });
   } catch (error) {
