@@ -40,9 +40,17 @@ const SAFETY_BUFFER = Math.max(0.02, Math.min(0.5, Number(process.env.SAFETY_BUF
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 120_000);
 const RATE_LIMIT_BACKOFF_MS = Number(process.env.RATE_LIMIT_BACKOFF_MS || 180_000);
 
-// إعدادات منع البيع على خسارة (الحد الأدنى لنسبة الربح الصافي قبل السماح بالإغلاق)
+// إعدادات المنع البرمجي لفتح BUY عند القمم والتشبع والقفزات الحادة
+const MAX_BUY_RSI = Number(process.env.MAX_BUY_RSI || 70);
+const MAX_BUY_RANGE_POS = Number(process.env.MAX_BUY_RANGE_POS || 0.85);
+const MAX_BUY_MOM1_PCT = Number(process.env.MAX_BUY_MOM1_PCT || 1.8);
+
+// إعدادات منع البيع على خسارة وحماية الانعكاس السريع
 const MIN_PROFIT_PCT = Number(process.env.MIN_PROFIT_PCT || 0.15);
 const ALLOW_NO_LOSS_SELL = String(process.env.ALLOW_NO_LOSS_SELL || 'true').toLowerCase() !== 'false';
+const FAST_REVERSAL_GUARD = String(process.env.FAST_REVERSAL_GUARD || 'true').toLowerCase() !== 'false';
+const MAX_DRAWDOWN_STOP_PCT = Number(process.env.MAX_DRAWDOWN_STOP_PCT || 8);
+const REVERSAL_DROP_PCT = Number(process.env.REVERSAL_DROP_PCT || 1.2);
 
 // إعدادات التكيف مع الرافعة المالية
 const LEVERAGE_ADAPT_STEP = Math.max(1, Number(process.env.LEVERAGE_ADAPT_STEP || 5));
@@ -89,10 +97,11 @@ const cachedWorkingModel = {
 
 const contractSpecsMap = new Map();
 const topGainersMap = new Map();
+const positionPeakPnlMap = new Map();
 
 let botState = {
   env: BINGX_ENV,
-  mode: 'mtf-scalp-no-loss-sell',
+  mode: 'mtf-scalp-top-guard-reversal-shield',
   timeframe: TIMEFRAME,
   htfTimeframe: HTF_TIMEFRAME,
   strictHtfOnly: STRICT_HTF_ONLY,
@@ -620,6 +629,38 @@ function checkHtfAlignment(action, htf) {
   return { allowed: true, reason: null };
 }
 
+function checkBuyTopGuard(metrics) {
+  if (!metrics) {
+    return { allowed: false, reason: 'تعذر التحقق من مؤشرات القمة لفتح BUY' };
+  }
+  const rsi = Number(metrics.rsi ?? 50);
+  const rangePos = Number(metrics.rangePos ?? 0.5);
+  const mom1Pct = Number(metrics.mom1Pct ?? 0);
+
+  if (rsi >= MAX_BUY_RSI) {
+    return {
+      allowed: false,
+      reason: `تم منع فتح BUY برمجياً: RSI (${rsi}) وصل أو تجاوز الحد الأقصى المسموح (${MAX_BUY_RSI})`
+    };
+  }
+
+  if (rangePos > MAX_BUY_RANGE_POS) {
+    return {
+      allowed: false,
+      reason: `تم منع فتح BUY برمجياً: موقع السعر في النطاق rangePos (${rangePos}) قريب جداً من القمة (> ${MAX_BUY_RANGE_POS})`
+    };
+  }
+
+  if (mom1Pct > MAX_BUY_MOM1_PCT) {
+    return {
+      allowed: false,
+      reason: `تم منع فتح BUY برمجياً: قفزة السعر الأخيرة mom1Pct (${mom1Pct}%) حادة جداً (> ${MAX_BUY_MOM1_PCT}%)`
+    };
+  }
+
+  return { allowed: true, reason: null };
+}
+
 async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = KLINES_LIMIT) {
   const [candles, htf] = await Promise.all([
     fetchCandles(symbol, interval, limit),
@@ -694,7 +735,7 @@ async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = K
   const htfConflict =
     (mom1Pct > 0.1 && htf.bias === 'HTF_BEARISH') ||
     (mom1Pct < -0.1 && htf.bias === 'HTF_BULLISH');
-  const overextended = rsi >= 78 || rsi <= 22;
+  const overextended = rsi >= MAX_BUY_RSI || rangePos > MAX_BUY_RANGE_POS || rsi <= 22;
 
   const scalpScore = Number(
     Math.max(
@@ -758,7 +799,7 @@ async function getAllOpenPositions(currentMarkPrice) {
   const data = await bingxRequest('GET', '/openApi/swap/v2/user/positions', {});
   const rawList = Array.isArray(data) ? data : [];
 
-  return rawList
+  const activePositions = rawList
     .filter((p) => Math.abs(Number(p.positionAmt || 0)) > 0)
     .map((p) => {
       const amt = Number(p.positionAmt);
@@ -785,6 +826,11 @@ async function getAllOpenPositions(currentMarkPrice) {
               : ((entryPrice - markPrice) / entryPrice) * 100
             : 0;
 
+      const posKey = `${p.symbol}_${side}`;
+      const prevPeak = positionPeakPnlMap.get(posKey) ?? pnlPercent;
+      const peakPnlPercent = Math.max(prevPeak, pnlPercent);
+      positionPeakPnlMap.set(posKey, peakPnlPercent);
+
       return {
         symbol: p.symbol,
         side,
@@ -793,9 +839,49 @@ async function getAllOpenPositions(currentMarkPrice) {
         markPrice,
         unrealizedPnl,
         pnlPercent,
+        peakPnlPercent,
         leverage: Number(p.leverage || 0)
       };
     });
+
+  const activeKeys = new Set(activePositions.map((p) => `${p.symbol}_${p.side}`));
+  for (const key of positionPeakPnlMap.keys()) {
+    if (!activeKeys.has(key)) {
+      positionPeakPnlMap.delete(key);
+    }
+  }
+
+  return activePositions;
+}
+
+function checkFastReversal(pos, market) {
+  if (!FAST_REVERSAL_GUARD || !pos) {
+    return { shouldClose: false, reason: null };
+  }
+
+  const peakPnl = Number(pos.peakPnlPercent ?? pos.pnlPercent ?? 0);
+  const currPnl = Number(pos.pnlPercent ?? 0);
+  const dropFromPeak = peakPnl - currPnl;
+  const mom1Pct = Number(market?.metrics?.mom1Pct ?? 0);
+
+  if (currPnl <= -Math.abs(MAX_DRAWDOWN_STOP_PCT)) {
+    return {
+      shouldClose: true,
+      reason: `حماية الانعكاس السريع (${pos.symbol}): الخسارة بلغت ${currPnl.toFixed(2)}% وتجاوزت حد الإيقاف ${-Math.abs(MAX_DRAWDOWN_STOP_PCT)}%`
+    };
+  }
+
+  const adverseMove =
+    pos.side === 'LONG' ? mom1Pct < -Math.abs(REVERSAL_DROP_PCT) : mom1Pct > Math.abs(REVERSAL_DROP_PCT);
+
+  if (peakPnl > 0.3 && dropFromPeak >= Math.max(1.0, REVERSAL_DROP_PCT) && adverseMove) {
+    return {
+      shouldClose: true,
+      reason: `حماية الانعكاس السريع (${pos.symbol}): انعكاس حاد من قمة ربح ${peakPnl.toFixed(2)}% إلى ${currPnl.toFixed(2)}% مع زخم معاكس (${mom1Pct}%)`
+    };
+  }
+
+  return { shouldClose: false, reason: null };
 }
 
 function canClosePositionWithoutLoss(pos) {
@@ -977,7 +1063,6 @@ async function callOpenAICompatibleProvider({
   if (!response.ok) {
     const errorText = await response.text();
 
-    // تجاوز حد الطلبات
     if (response.status === 429) {
       const retryAfter = Number(response.headers.get('retry-after'));
 
@@ -995,7 +1080,6 @@ async function callOpenAICompatibleProvider({
       );
     }
 
-    // تجاوز حد الرموز المسموح بها
     if (
       response.status === 413 ||
       errorText.toLowerCase().includes('input tokens per minute') ||
@@ -1048,7 +1132,7 @@ Rules:
 1. BUY only if htfBias is HTF_BULLISH.
 2. SELL only if htfBias is HTF_BEARISH.
 3. Never trade against the higher timeframe.
-4. Avoid BUY when RSI >= 75 or rangePosition > 0.88.
+4. Avoid BUY when RSI >= 70 or rangePosition > 0.85 or momentum1 > 1.8.
 5. Avoid SELL when RSI <= 25 or rangePosition < 0.12.
 6. Consider momentum, EMA, VWAP, volume, ATR and liquidity.
 7. Do not select a symbol outside the candidates list.
@@ -1145,7 +1229,6 @@ Required JSON:
     }
   }
 
-  // لا تفتح صفقة إذا فشلت جميع المزودات
   const safeSymbol = availableSymbols[0] || FALLBACK_SYMBOL;
 
   console.warn(
@@ -1196,6 +1279,56 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
     quantityPrecisionSpec: spec.quantityPrecision,
     lastOrderPayload
   };
+
+  // فحص حماية الانعكاس السريع على الصفقة المفتوحة أولاً
+  if (anyOpenPos) {
+    const posMarket =
+      marketMap.get(anyOpenPos.symbol) || (await getAdvancedMarketAnalysis(anyOpenPos.symbol));
+    const reversalCheck = checkFastReversal(anyOpenPos, posMarket);
+
+    if (reversalCheck.shouldClose) {
+      try {
+        const closeSide = anyOpenPos.side === 'LONG' ? 'SELL' : 'BUY';
+        const closePositionSide = hedgeMode ? anyOpenPos.side : 'BOTH';
+        const orderRes = await placeOrder({
+          symbol: anyOpenPos.symbol,
+          side: closeSide,
+          positionSide: closePositionSide,
+          quantity: anyOpenPos.positionAmt,
+          markPrice: posMarket.markPrice || anyOpenPos.markPrice,
+          reduceOnly: !hedgeMode,
+          hedgeMode
+        });
+
+        positionPeakPnlMap.delete(`${anyOpenPos.symbol}_${anyOpenPos.side}`);
+
+        return {
+          result: {
+            ...decision,
+            symbol: anyOpenPos.symbol,
+            leverage: anyOpenPos.leverage || chosenLeverage,
+            markPrice: posMarket.markPrice || anyOpenPos.markPrice,
+            action: 'CLOSE',
+            reason: reversalCheck.reason
+          },
+          diag: {
+            ...baseDiag,
+            calculatedQty: anyOpenPos.positionAmt,
+            notionalUSDT: Number(
+              (anyOpenPos.positionAmt * (posMarket.markPrice || anyOpenPos.markPrice)).toFixed(8)
+            ),
+            lastOrderPayload: orderRes.payload,
+            holdOrSkipReason: reversalCheck.reason,
+            bingxOrderError: null
+          }
+        };
+      } catch (revErr) {
+        bingxOrderError = revErr.message;
+        lastOrderPayload = revErr.attemptedPayload || null;
+        holdOrSkipReason = `فشل إغلاق الصفقة عند الانعكاس السريع: ${revErr.message}`;
+      }
+    }
+  }
 
   if (decision.action === 'CLOSE') {
     const posToClose = openPosOnTarget || anyOpenPos;
@@ -1250,6 +1383,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
         hedgeMode
       });
       lastOrderPayload = orderRes.payload;
+      positionPeakPnlMap.delete(`${posToClose.symbol}_${posToClose.side}`);
 
       return {
         result: {
@@ -1294,6 +1428,29 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
   }
 
   if (decision.action === 'BUY' || decision.action === 'SELL') {
+    if (decision.action === 'BUY') {
+      const topGuard = checkBuyTopGuard(targetMarket.metrics);
+      if (!topGuard.allowed) {
+        holdOrSkipReason = topGuard.reason;
+        return {
+          result: {
+            ...decision,
+            symbol: targetSymbol,
+            leverage: chosenLeverage,
+            markPrice,
+            action: 'HOLD',
+            reason: `${decision.reason} | ${holdOrSkipReason}`
+          },
+          diag: {
+            ...baseDiag,
+            holdOrSkipReason,
+            lastOrderPayload: null,
+            bingxOrderError: null
+          }
+        };
+      }
+    }
+
     const htfCheck = checkHtfAlignment(decision.action, targetMarket.htf);
     if (!htfCheck.allowed) {
       holdOrSkipReason = htfCheck.reason;
@@ -1335,8 +1492,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
     }
 
     if (positions.length >= MAX_OPEN_POSITIONS) {
-      holdOrSkipReason =
-        `تم بلوغ الحد الأقصى للمراكز المفتوحة (${MAX_OPEN_POSITIONS})`;
+      holdOrSkipReason = `تم بلوغ الحد الأقصى للمراكز المفتوحة (${MAX_OPEN_POSITIONS})`;
 
       return {
         result: {
@@ -1591,12 +1747,15 @@ async function runBotCycle() {
 
     const { decision: aiDecision, aiErrors } = await askAIWithTripleFallback(
       {
-        style: 'mtf-scalp-no-loss-sell',
+        style: 'mtf-scalp-top-guard-reversal-shield',
         env: BINGX_ENV,
         tf: TIMEFRAME,
         htf: HTF_TIMEFRAME,
         strictHtfOnly: STRICT_HTF_ONLY,
         minProfitPct: MIN_PROFIT_PCT,
+        maxBuyRsi: MAX_BUY_RSI,
+        maxBuyRangePos: MAX_BUY_RANGE_POS,
+        maxDrawdownStopPct: MAX_DRAWDOWN_STOP_PCT,
         minLeverage: 10,
         maxLeverage: LEVERAGE_ADAPT_MAX,
         bal: Number(availableBalance.toFixed(8)),
@@ -1630,7 +1789,7 @@ async function runBotCycle() {
 
     botState = {
       env: BINGX_ENV,
-      mode: 'mtf-scalp-no-loss-sell',
+      mode: 'mtf-scalp-top-guard-reversal-shield',
       timeframe: TIMEFRAME,
       htfTimeframe: HTF_TIMEFRAME,
       strictHtfOnly: STRICT_HTF_ONLY,
@@ -1766,7 +1925,7 @@ app.get('/api/bingx-check', async (req, res) => {
 
 app.listen(PORT, () => {
   console.log(
-    `الخادم يعمل على المنفذ ${PORT} في وضع (${BINGX_ENV}) | فريم ${TIMEFRAME} + تأكيد ${HTF_TIMEFRAME} (strict=${STRICT_HTF_ONLY}) + منع البيع على خسارة (${MIN_PROFIT_PCT}%) | تكيف الرافعة: ${LEVERAGE_ADAPT_STEP} → ${LEVERAGE_ADAPT_MAX}x`
+    `الخادم يعمل على المنفذ ${PORT} في وضع (${BINGX_ENV}) | فريم ${TIMEFRAME} + تأكيد ${HTF_TIMEFRAME} (strict=${STRICT_HTF_ONLY}) + منع القمم (RSI<=${MAX_BUY_RSI}, range<=${MAX_BUY_RANGE_POS}) + حماية الانعكاس (${MAX_DRAWDOWN_STOP_PCT}%) | تكيف الرافعة: ${LEVERAGE_ADAPT_STEP} → ${LEVERAGE_ADAPT_MAX}x`
   );
   runBotCycle();
   setInterval(runBotCycle, INTERVAL_MS);
