@@ -939,7 +939,7 @@ async function callOpenAICompatibleProvider({
 async function askAIWithTripleFallback(payload, availableSymbols) {
   const systemPrompt = `أنت محلل كمي ومتداول عقود آجلة محترف على BingX.
 
-مهمتك تحليل أفضل 20 عملة صاعدة في سوق USDT Futures واختيار أفضل فرصة سكالبينج واحدة فقط.
+مهمتك تحليل أفضل العملات المرشحة في سوق USDT Futures واختيار أفضل فرصة سكالبينج واحدة فقط.
 
 لكل عملة تتوفر البيانات التالية:
 - ترتيب ارتفاع العملة خلال 24 ساعة.
@@ -953,7 +953,7 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
 - قفزة حجم التداول.
 - موقع السعر في النطاق.
 - اختلال الذيول.
-- آخر الشموع.
+- درجة السكالبينج (scalpScore).
 
 قواعد التحليل:
 
@@ -1379,6 +1379,29 @@ async function runBotCycle() {
       k: a.candles
     }));
 
+    const aiCandidates = candidateList
+      .slice()
+      .sort((a, b) => Number(b.m?.scalpScore || 0) - Number(a.m?.scalpScore || 0))
+      .slice(0, 5);
+
+    const compactCandidates = aiCandidates.map((c) => ({
+      symbol: c.sym,
+      price: c.px,
+      gain24h: c.gain24h,
+      scalpScore: c.m?.scalpScore,
+      metrics: {
+        rsi: c.m?.rsi,
+        ema: c.m?.emaTrend,
+        atr: c.m?.atrPct,
+        vwap: c.m?.vwapBias,
+        momentum1: c.m?.mom1Pct,
+        momentum3: c.m?.mom3Pct,
+        volumeSpike: c.m?.volSpike,
+        rangePosition: c.m?.rangePos,
+        wickImbalance: c.m?.wickImb
+      }
+    }));
+
     const { decision: aiDecision, aiErrors } = await askAIWithTripleFallback(
       {
         style: 'advanced-technical-no-loss-sell',
@@ -1395,9 +1418,9 @@ async function runBotCycle() {
           pnlPct: Number(p.pnlPercent.toFixed(2)),
           uPnl: Number(p.unrealizedPnl.toFixed(4))
         })),
-        candidates: candidateList
+        candidates: compactCandidates
       },
-      analyses.map((a) => a.symbol)
+      compactCandidates.map((c) => c.symbol)
     );
 
     const { result: finalDecision, diag } = await executeDecision(aiDecision, {
