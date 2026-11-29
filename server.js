@@ -16,18 +16,22 @@ const MISTRAL_MODEL = process.env.MISTRAL_MODEL || 'mistral-small-latest';
 const OPENROUTER_MODEL = process.env.OPENROUTER_MODEL || 'openrouter/free';
 const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.1-8b-instant';
 
-// مفاتيح BingX - مضبوطة افتراضياً على التداول الحقيقي (live)
+// مفاتيح BingX
 const BINGX_API_KEY = process.env.BINGX_API_KEY;
 const BINGX_API_SECRET = process.env.BINGX_API_SECRET;
 const BINGX_ENV = (process.env.BINGX_ENV || 'live').toLowerCase();
 
-// إعدادات التشغيل والاصطياد السريع الحر
+// إعدادات التشغيل
 const FALLBACK_SYMBOL = process.env.SYMBOL || 'BTC-USDT';
 const TIMEFRAME = process.env.TIMEFRAME || '1m';
 const SCAN_CANDIDATES_LIMIT = Number(process.env.SCAN_CANDIDATES_LIMIT || 12);
 const SAFETY_BUFFER = Number(process.env.SAFETY_BUFFER || 0.02);
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 120_000);
 const RATE_LIMIT_BACKOFF_MS = Number(process.env.RATE_LIMIT_BACKOFF_MS || 180_000);
+
+// ✅ [جديد] إعدادات التكيف مع الرافعة المالية
+const LEVERAGE_ADAPT_STEP = Number(process.env.LEVERAGE_ADAPT_STEP || 5);   // مقدار الزيادة في كل مرة
+const LEVERAGE_ADAPT_MAX = Number(process.env.LEVERAGE_ADAPT_MAX || 50);   // الحد الأقصى للتكيف
 
 const BINGX_BASE_URL =
   BINGX_ENV === 'demo'
@@ -267,12 +271,7 @@ async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = 1
   }));
 
   if (!candles.length) {
-    return {
-      symbol,
-      markPrice: 0,
-      candles: [],
-      metrics: null
-    };
+    return { symbol, markPrice: 0, candles: [], metrics: null };
   }
 
   const last = candles[candles.length - 1];
@@ -311,11 +310,7 @@ async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = 1
     symbol,
     markPrice: last.close,
     candles: candles.slice(-5).map((c) => ({
-      o: c.open,
-      h: c.high,
-      l: c.low,
-      c: c.close,
-      v: c.volume
+      o: c.open, h: c.high, l: c.low, c: c.close, v: c.volume
     })),
     metrics: {
       mom1Pct: Number(mom1Pct.toFixed(3)),
@@ -373,17 +368,16 @@ async function getAllOpenPositions(currentMarkPrice) {
     });
 }
 
-// ✅ [تعديل] وضع التحوط: تمرير side مباشرة كـ LONG/SHORT، دون تجربة BOTH أو حذفه
+// ✅ وضع التحوط: تمرير side مباشرة كـ LONG/SHORT
 async function setLeverage(symbol, side, leverage) {
-  // side يجب أن يكون 'LONG' أو 'SHORT'
   return await bingxRequest('POST', '/openApi/swap/v2/trade/leverage', {
     symbol,
-    side, // في وضع التحوط، يجب تمرير LONG/SHORT
+    side,
     leverage
   });
 }
 
-// ✅ [تعديل] وضع التحوط: إجبار تمرير positionSide، دون محاولة BOTH أو حذفه
+// ✅ وضع التحوط: إجبار تمرير positionSide
 async function placeOrder({ symbol, side, positionSide, quantity, reduceOnly = false }) {
   const formattedQty = normalizeOrderQuantity(symbol, quantity);
   if (!Number.isFinite(formattedQty) || formattedQty <= 0) {
@@ -397,7 +391,7 @@ async function placeOrder({ symbol, side, positionSide, quantity, reduceOnly = f
   const params = {
     symbol,
     side,
-    positionSide, // في وضع التحوط، يجب تمرير LONG/SHORT
+    positionSide,
     type: 'MARKET',
     quantity: formattedQty
   };
@@ -418,6 +412,23 @@ function calculateFullCapitalQuantity(availableBalance, leverage, price, safetyB
   const usableMargin = availableBalance * (1 - safetyBuffer);
   const positionValueUSDT = usableMargin * leverage;
   return positionValueUSDT / price;
+}
+
+// ✅ [جديد] تحديد ما إذا كان الخطأ بسبب نقص الرصيد/المبلغ
+function isInsufficientFundsError(errorMsg) {
+  if (!errorMsg) return false;
+  const msg = String(errorMsg).toLowerCase();
+  return (
+    msg.includes('insufficient') ||
+    msg.includes('balance') ||
+    msg.includes('margin') ||
+    msg.includes('minnotional') ||
+    msg.includes('min notional') ||
+    msg.includes('trade minusdt') ||
+    msg.includes('amount') ||
+    msg.includes('not enough') ||
+    msg.includes('109400') // BingX 109400 قد يكون أيضاً بسبب عدم بلوغ الحد الأدنى، نتحقق من الرسالة المحددة
+  );
 }
 
 function parseDecisionJson(rawContent, availableSymbols = []) {
@@ -456,21 +467,9 @@ function isLikelyChatModel(id) {
   if (!id) return false;
   const lower = String(id).toLowerCase();
   const blockedKeywords = [
-    'guard',
-    'prompt-guard',
-    'orpheus',
-    'whisper',
-    'embed',
-    'embedding',
-    'tts',
-    'audio',
-    'speech',
-    'vision',
-    'moderation',
-    'transcribe',
-    'safeguard',
-    'rerank',
-    'gpt-oss'
+    'guard', 'prompt-guard', 'orpheus', 'whisper', 'embed', 'embedding',
+    'tts', 'audio', 'speech', 'vision', 'moderation', 'transcribe',
+    'safeguard', 'rerank', 'gpt-oss'
   ];
   if (blockedKeywords.some((k) => lower.includes(k))) return false;
 
@@ -494,19 +493,9 @@ async function fetchAvailableChatModels(baseUrl, apiKey) {
 }
 
 async function callOpenAICompatibleProvider({
-  id,
-  label,
-  url,
-  apiKey,
-  model,
-  systemPrompt,
-  userContent,
-  availableSymbols,
-  useJsonFormat = false
+  id, label, url, apiKey, model, systemPrompt, userContent, availableSymbols, useJsonFormat = false
 }) {
-  if (!apiKey) {
-    throw new Error(`مفتاح ${label} غير مضبوط`);
-  }
+  if (!apiKey) throw new Error(`مفتاح ${label} غير مضبوط`);
 
   const now = Date.now();
   if (now < cooldownUntil[id]) {
@@ -524,10 +513,7 @@ async function callOpenAICompatibleProvider({
         { role: 'user', content: userContent }
       ]
     };
-
-    if (jsonMode) {
-      body.response_format = { type: 'json_object' };
-    }
+    if (jsonMode) body.response_format = { type: 'json_object' };
 
     return fetch(url, {
       method: 'POST',
@@ -553,16 +539,10 @@ async function callOpenAICompatibleProvider({
         try {
           response = await sendChatRequest(targetModel, false);
         } catch (netErr) {
-          throw {
-            retryableModel: true,
-            message: `${label} شبكة [${targetModel}]: ${netErr.message}`
-          };
+          throw { retryableModel: true, message: `${label} شبكة [${targetModel}]: ${netErr.message}` };
         }
       } else {
-        throw {
-          retryableModel: true,
-          message: `${label} error (400) [${targetModel}]: ${firstErr}`
-        };
+        throw { retryableModel: true, message: `${label} error (400) [${targetModel}]: ${firstErr}` };
       }
     }
 
@@ -613,9 +593,7 @@ async function callOpenAICompatibleProvider({
       lastErrorMsg = errObj.message || String(errObj);
       if (errObj.retryableModel) {
         badModelsCache[id].add(targetModel);
-        if (cachedWorkingModel[id] === targetModel) {
-          cachedWorkingModel[id] = null;
-        }
+        if (cachedWorkingModel[id] === targetModel) cachedWorkingModel[id] = null;
         continue;
       }
       throw new Error(lastErrorMsg);
@@ -632,16 +610,13 @@ async function callOpenAICompatibleProvider({
     } catch (errObj) {
       badModelsCache[id].add(fallbackModel);
       lastErrorMsg = errObj.message || String(errObj);
-      if (!errObj.retryableModel) {
-        throw new Error(lastErrorMsg);
-      }
+      if (!errObj.retryableModel) throw new Error(lastErrorMsg);
     }
   }
 
   throw new Error(lastErrorMsg || `فشلت النماذج المتاحة لدى ${label}`);
 }
 
-// 1) Mistral -> 2) OpenRouter -> 3) Groq
 async function askAIWithTripleFallback(payload, availableSymbols) {
   const systemPrompt = `أنت بوت اصطياد سريع (Scalping / Sniper) في عقود الآجلة الحقيقية على BingX.
 تم تجهيز تحليل متقدم لكل عملة من المنصة (زخم mom1Pct/mom3Pct، قفزة حجم volSpike، موقع السعر في المدى rangePos، ذيول wickImb، ودرجة السرعة scalpScore).
@@ -654,28 +629,19 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
 
   const providers = [
     {
-      id: 'mistral',
-      label: 'Mistral',
+      id: 'mistral', label: 'Mistral',
       url: 'https://api.mistral.ai/v1/chat/completions',
-      apiKey: MISTRAL_API_KEY,
-      model: MISTRAL_MODEL,
-      useJsonFormat: true
+      apiKey: MISTRAL_API_KEY, model: MISTRAL_MODEL, useJsonFormat: true
     },
     {
-      id: 'openrouter',
-      label: 'OpenRouter',
+      id: 'openrouter', label: 'OpenRouter',
       url: 'https://openrouter.ai/api/v1/chat/completions',
-      apiKey: OPENROUTER_API_KEY,
-      model: OPENROUTER_MODEL,
-      useJsonFormat: false
+      apiKey: OPENROUTER_API_KEY, model: OPENROUTER_MODEL, useJsonFormat: false
     },
     {
-      id: 'groq',
-      label: 'Groq',
+      id: 'groq', label: 'Groq',
       url: 'https://api.groq.com/openai/v1/chat/completions',
-      apiKey: GROQ_API_KEY,
-      model: GROQ_MODEL,
-      useJsonFormat: true
+      apiKey: GROQ_API_KEY, model: GROQ_MODEL, useJsonFormat: true
     }
   ];
 
@@ -684,10 +650,7 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
   for (const p of providers) {
     try {
       const decision = await callOpenAICompatibleProvider({
-        ...p,
-        systemPrompt,
-        userContent,
-        availableSymbols
+        ...p, systemPrompt, userContent, availableSymbols
       });
       return { decision, aiErrors: errors };
     } catch (err) {
@@ -708,15 +671,12 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
   const anyOpenPos = positions[0] || null;
 
   const spec = getContractSpec(targetSymbol);
-  const chosenLeverage = decision.leverage || 10;
+  let chosenLeverage = decision.leverage || 10;
   const rawQty = calculateFullCapitalQuantity(
-    availableBalance,
-    chosenLeverage,
-    markPrice,
-    SAFETY_BUFFER
+    availableBalance, chosenLeverage, markPrice, SAFETY_BUFFER
   );
-  const formattedQty = normalizeOrderQuantity(targetSymbol, rawQty);
-  const notionalUSDT = Number((formattedQty * markPrice).toFixed(4));
+  let formattedQty = normalizeOrderQuantity(targetSymbol, rawQty);
+  let notionalUSDT = Number((formattedQty * markPrice).toFixed(4));
 
   let holdOrSkipReason = null;
   let bingxOrderError = null;
@@ -737,19 +697,14 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
       holdOrSkipReason = 'طلب الذكاء الاصطناعي CLOSE ولكن لا توجد صفقة مفتوحة لإغلاقها';
       return {
         result: {
-          ...decision,
-          symbol: targetSymbol,
-          leverage: chosenLeverage,
-          markPrice,
-          action: 'HOLD',
-          reason: `${decision.reason} | ${holdOrSkipReason}`
+          ...decision, symbol: targetSymbol, leverage: chosenLeverage, markPrice,
+          action: 'HOLD', reason: `${decision.reason} | ${holdOrSkipReason}`
         },
         diag: { ...baseDiag, holdOrSkipReason, bingxOrderError }
       };
     }
 
     try {
-      // في وضع التحوط: إغلاق LONG يستخدم SELL، إغلاق SHORT يستخدم BUY
       const closeSide = posToClose.side === 'LONG' ? 'SELL' : 'BUY';
       const orderRes = await placeOrder({
         symbol: posToClose.symbol,
@@ -762,19 +717,13 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
 
       return {
         result: {
-          ...decision,
-          symbol: posToClose.symbol,
-          leverage: posToClose.leverage || chosenLeverage,
-          markPrice,
-          action: 'CLOSE'
+          ...decision, symbol: posToClose.symbol,
+          leverage: posToClose.leverage || chosenLeverage, markPrice, action: 'CLOSE'
         },
         diag: {
-          ...baseDiag,
-          calculatedQty: posToClose.positionAmt,
+          ...baseDiag, calculatedQty: posToClose.positionAmt,
           notionalUSDT: Number((posToClose.positionAmt * markPrice).toFixed(4)),
-          lastOrderPayload,
-          holdOrSkipReason: null,
-          bingxOrderError: null
+          lastOrderPayload, holdOrSkipReason: null, bingxOrderError: null
         }
       };
     } catch (err) {
@@ -783,20 +732,14 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
       holdOrSkipReason = `فشل إغلاق الصفقة الحقيقية على BingX: ${err.message}`;
       return {
         result: {
-          ...decision,
-          symbol: posToClose.symbol,
-          leverage: posToClose.leverage || chosenLeverage,
-          markPrice,
-          action: 'HOLD',
-          reason: `${decision.reason} | ${holdOrSkipReason}`
+          ...decision, symbol: posToClose.symbol,
+          leverage: posToClose.leverage || chosenLeverage, markPrice,
+          action: 'HOLD', reason: `${decision.reason} | ${holdOrSkipReason}`
         },
         diag: {
-          ...baseDiag,
-          calculatedQty: posToClose.positionAmt,
+          ...baseDiag, calculatedQty: posToClose.positionAmt,
           notionalUSDT: Number((posToClose.positionAmt * markPrice).toFixed(4)),
-          lastOrderPayload,
-          holdOrSkipReason,
-          bingxOrderError
+          lastOrderPayload, holdOrSkipReason, bingxOrderError
         }
       };
     }
@@ -807,10 +750,8 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
       holdOrSkipReason = `توجد صفقة ${openPosOnTarget.side} مفتوحة بالفعل على ${targetSymbol}`;
       return {
         result: {
-          ...decision,
-          symbol: targetSymbol,
-          leverage: openPosOnTarget.leverage || chosenLeverage,
-          markPrice,
+          ...decision, symbol: targetSymbol,
+          leverage: openPosOnTarget.leverage || chosenLeverage, markPrice,
           action: 'HOLD',
           reason: `${holdOrSkipReason}؛ انتظر CLOSE أولاً للخروج السريع أو عكس الاتجاه`
         },
@@ -822,86 +763,110 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
       holdOrSkipReason = `الرصيد الحقيقي المتاح (${availableBalance}) يساوي أو أقل من صفر في حساب العقود`;
       return {
         result: {
-          ...decision,
-          symbol: targetSymbol,
-          leverage: chosenLeverage,
-          markPrice,
-          action: 'HOLD',
-          reason: holdOrSkipReason
+          ...decision, symbol: targetSymbol, leverage: chosenLeverage, markPrice,
+          action: 'HOLD', reason: holdOrSkipReason
         },
         diag: { ...baseDiag, holdOrSkipReason, bingxOrderError: null }
       };
     }
 
-    if (formattedQty <= 0 || markPrice <= 0) {
-      holdOrSkipReason = `الكمية المحسوبة (${formattedQty}) أو السعر (${markPrice}) غير صالح لفتح الصفقة`;
-      return {
-        result: {
-          ...decision,
-          symbol: targetSymbol,
-          leverage: chosenLeverage,
-          markPrice,
-          action: 'HOLD',
-          reason: holdOrSkipReason
-        },
-        diag: { ...baseDiag, holdOrSkipReason, bingxOrderError: null }
-      };
-    }
+    // ✅ [جديد] حلقة التكيف مع الرافعة المالية
+    const positionSide = decision.action === 'BUY' ? 'LONG' : 'SHORT';
+    const orderSide = decision.action === 'BUY' ? 'BUY' : 'SELL';
+    let lastLeverageError = null;
+    let lastOrderError = null;
 
-    try {
-      // في وضع التحوط: BUY -> LONG (فتح شراء)، SELL -> SHORT (فتح بيع)
-      const positionSide = decision.action === 'BUY' ? 'LONG' : 'SHORT';
-      const orderSide = decision.action === 'BUY' ? 'BUY' : 'SELL';
+    for (let lev = chosenLeverage; lev <= LEVERAGE_ADAPT_MAX; lev += LEVERAGE_ADAPT_STEP) {
+      // إعادة حساب الكمية والسعر عند كل زيادة في الرافعة المالية
+      const qty = calculateFullCapitalQuantity(availableBalance, lev, markPrice, SAFETY_BUFFER);
+      const normQty = normalizeOrderQuantity(targetSymbol, qty);
+      const ntl = Number((normQty * markPrice).toFixed(4));
 
-      try {
-        await setLeverage(targetSymbol, positionSide, chosenLeverage);
-      } catch (levErr) {
-        console.warn(`تنبيه ضبط الرافعة [${targetSymbol}] (${chosenLeverage}x):`, levErr.message);
+      if (normQty <= 0) {
+        lastOrderError = `الكمية المحسوبة (${normQty}) غير صالحة عند الرافعة ${lev}x`;
+        continue;
       }
 
-      const orderRes = await placeOrder({
-        symbol: targetSymbol,
-        side: orderSide,
-        positionSide,
-        quantity: formattedQty
-      });
-      lastOrderPayload = orderRes.payload;
+      try {
+        // محاولة ضبط الرافعة المالية
+        await setLeverage(targetSymbol, positionSide, lev);
+      } catch (levErr) {
+        lastLeverageError = levErr.message;
+        console.warn(`تنبيه ضبط الرافعة [${targetSymbol}] (${lev}x):`, levErr.message);
+        // استمر في المحاولة، قد يكون إعداد الرافعة المالية موجوداً بالفعل
+      }
 
-      return {
-        result: {
-          ...decision,
+      try {
+        const orderRes = await placeOrder({
           symbol: targetSymbol,
-          leverage: chosenLeverage,
-          markPrice
-        },
-        diag: { ...baseDiag, lastOrderPayload, holdOrSkipReason: null, bingxOrderError: null }
-      };
-    } catch (err) {
-      bingxOrderError = err.message;
-      lastOrderPayload = err.attemptedPayload || null;
-      holdOrSkipReason = `رفضت BingX تنفيذ أمر ${decision.action} على ${targetSymbol} (قيمة الصفقة ~${notionalUSDT} USDT): ${err.message}`;
-      return {
-        result: {
-          ...decision,
-          symbol: targetSymbol,
-          leverage: chosenLeverage,
-          markPrice,
-          action: 'HOLD',
-          reason: `${decision.reason} | ${holdOrSkipReason}`
-        },
-        diag: { ...baseDiag, lastOrderPayload, holdOrSkipReason, bingxOrderError }
-      };
+          side: orderSide,
+          positionSide,
+          quantity: normQty
+        });
+
+        // نجح الطلب
+        chosenLeverage = lev;
+        formattedQty = normQty;
+        notionalUSDT = ntl;
+        lastOrderPayload = orderRes.payload;
+
+        return {
+          result: {
+            ...decision, symbol: targetSymbol, leverage: lev, markPrice,
+            reason: `${decision.reason} (تكيف الرافعة إلى ${lev}x)`
+          },
+          diag: {
+            ...baseDiag,
+            calculatedQty: formattedQty,
+            notionalUSDT,
+            lastOrderPayload,
+            holdOrSkipReason: null,
+            bingxOrderError: null
+          }
+        };
+      } catch (orderErr) {
+        lastOrderError = orderErr.message;
+
+        // إذا لم يكن الخطأ بسبب نقص الرصيد/المبلغ، توقف عن زيادة الرافعة المالية
+        if (!isInsufficientFundsError(orderErr.message)) {
+          holdOrSkipReason = `رفضت BingX تنفيذ أمر ${decision.action} على ${targetSymbol} (قيمة الصفقة ~${ntl} USDT): ${orderErr.message}`;
+          return {
+            result: {
+              ...decision, symbol: targetSymbol, leverage: lev, markPrice,
+              action: 'HOLD', reason: `${decision.reason} | ${holdOrSkipReason}`
+            },
+            diag: {
+              ...baseDiag, calculatedQty: normQty, notionalUSDT: ntl,
+              lastOrderPayload: orderErr.attemptedPayload || null,
+              holdOrSkipReason, bingxOrderError: orderErr.message
+            }
+          };
+        }
+
+        // خطأ بسبب نقص الرصيد، جرب الرافعة التالية
+        console.log(`⚠️ رصيد غير كافٍ عند ${lev}x (${normQty} ≈ ${ntl} USDT)، جاري رفع الرافعة إلى ${lev + LEVERAGE_ADAPT_STEP}x...`);
+      }
     }
+
+    // فشلت جميع محاولات التكيف مع الرافعة المالية
+    holdOrSkipReason = `فشلت جميع محاولات فتح الصفقة حتى الرافعة ${LEVERAGE_ADAPT_MAX}x. آخر خطأ: ${lastOrderError || lastLeverageError || 'غير معروف'}`;
+    return {
+      result: {
+        ...decision, symbol: targetSymbol, leverage: LEVERAGE_ADAPT_MAX, markPrice,
+        action: 'HOLD', reason: `${decision.reason} | ${holdOrSkipReason}`
+      },
+      diag: {
+        ...baseDiag, calculatedQty: formattedQty, notionalUSDT,
+        lastOrderPayload, holdOrSkipReason,
+        bingxOrderError: lastOrderError || lastLeverageError
+      }
+    };
   }
 
   holdOrSkipReason = `قرار الذكاء الاصطناعي هو HOLD: ${decision.reason}`;
   return {
     result: {
-      ...decision,
-      symbol: targetSymbol,
-      leverage: chosenLeverage,
-      markPrice,
-      action: 'HOLD'
+      ...decision, symbol: targetSymbol, leverage: chosenLeverage, markPrice, action: 'HOLD'
     },
     diag: { ...baseDiag, holdOrSkipReason, bingxOrderError: null }
   };
@@ -916,8 +881,7 @@ async function runBotCycle() {
 
     const openSymbols = positions.map((p) => p.symbol);
     const symbolsToScan = Array.from(new Set([...openSymbols, ...platformSymbols])).slice(
-      0,
-      SCAN_CANDIDATES_LIMIT
+      0, SCAN_CANDIDATES_LIMIT
     );
 
     const analyses = [];
@@ -935,19 +899,14 @@ async function runBotCycle() {
       }
     }
 
-    if (!analyses.length) {
-      throw new Error('لم يتمكن البوت من جلب بيانات أي عقد من المنصة');
-    }
+    if (!analyses.length) throw new Error('لم يتمكن البوت من جلب بيانات أي عقد من المنصة');
 
     const sortedBySpeed = [...analyses].sort(
       (a, b) => (b.metrics?.scalpScore || 0) - (a.metrics?.scalpScore || 0)
     );
 
     const candidateList = sortedBySpeed.map((a) => ({
-      sym: a.symbol,
-      px: a.markPrice,
-      m: a.metrics,
-      k: a.candles
+      sym: a.symbol, px: a.markPrice, m: a.metrics, k: a.candles
     }));
 
     const { decision: aiDecision, aiErrors } = await askAIWithTripleFallback(
@@ -957,11 +916,8 @@ async function runBotCycle() {
         tf: TIMEFRAME,
         bal: Number(availableBalance.toFixed(2)),
         openPos: positions.map((p) => ({
-          sym: p.symbol,
-          side: p.side,
-          entry: p.entryPrice,
-          lev: p.leverage,
-          pnlPct: Number(p.pnlPercent.toFixed(2))
+          sym: p.symbol, side: p.side, entry: p.entryPrice,
+          lev: p.leverage, pnlPct: Number(p.pnlPercent.toFixed(2))
         })),
         candidates: candidateList
       },
@@ -969,9 +925,7 @@ async function runBotCycle() {
     );
 
     const { result: finalDecision, diag } = await executeDecision(aiDecision, {
-      availableBalance,
-      positions,
-      marketMap
+      availableBalance, positions, marketMap
     });
 
     const primaryPrice =
@@ -1037,20 +991,15 @@ async function runBotCycle() {
 
 app.use(express.static(path.join(__dirname, 'public')));
 
-app.get('/api/status', (req, res) => {
-  res.json(botState);
-});
+app.get('/api/status', (req, res) => res.json(botState));
 
 app.get('/api/diagnostics', (req, res) => {
   res.json({
     ok: !botState.lastError && !lastDiagnostics.bingxOrderError,
     botStateSummary: {
-      env: botState.env,
-      activeSymbol: botState.activeSymbol,
-      leverage: botState.leverage,
-      availableBalance: botState.availableBalance,
-      lastDecision: botState.lastDecision,
-      lastError: botState.lastError,
+      env: botState.env, activeSymbol: botState.activeSymbol,
+      leverage: botState.leverage, availableBalance: botState.availableBalance,
+      lastDecision: botState.lastDecision, lastError: botState.lastError,
       positionsCount: botState.positions.length
     },
     diagnostics: lastDiagnostics
@@ -1064,20 +1013,13 @@ app.get('/api/contract-info', async (req, res) => {
     const list = Array.isArray(data) ? data : [];
     const found = list.find((c) => String(c.symbol).toUpperCase() === sym);
 
-    if (!found) {
-      return res.status(404).json({ ok: false, error: `العقد ${sym} غير موجود` });
-    }
+    if (!found) return res.status(404).json({ ok: false, error: `العقد ${sym} غير موجود` });
 
     res.json({
-      ok: true,
-      symbol: found.symbol,
-      status: found.status,
-      quantityPrecision: found.quantityPrecision,
-      pricePrecision: found.pricePrecision,
-      tradeMinQuantity: found.tradeMinQuantity,
-      minQty: found.minQty,
-      stepSize: found.stepSize,
-      raw: found
+      ok: true, symbol: found.symbol, status: found.status,
+      quantityPrecision: found.quantityPrecision, pricePrecision: found.pricePrecision,
+      tradeMinQuantity: found.tradeMinQuantity, minQty: found.minQty,
+      stepSize: found.stepSize, raw: found
     });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
@@ -1086,7 +1028,7 @@ app.get('/api/contract-info', async (req, res) => {
 
 app.listen(PORT, () => {
   console.log(
-    `الخادم يعمل على المنفذ ${PORT} في وضع (${BINGX_ENV}) | اصطياد سريع حر (${TIMEFRAME}) بدون قيود`
+    `الخادم يعمل على المنفذ ${PORT} في وضع (${BINGX_ENV}) | اصطياد سريع حر (${TIMEFRAME}) | تكيف الرافعة: ${LEVERAGE_ADAPT_STEP} → ${LEVERAGE_ADAPT_MAX}x`
   );
   runBotCycle();
   setInterval(runBotCycle, INTERVAL_MS);
