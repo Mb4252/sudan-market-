@@ -103,7 +103,9 @@ let lastDiagnostics = {
   calculatedQty: 0,
   notionalUSDT: 0,
   minQtySpec: 0,
+  minNotionalSpec: 0,
   quantityPrecisionSpec: null,
+  lastOrderPayload: null,
   marketPrice: 0,
   openPositionsCount: 0,
   holdOrSkipReason: null,
@@ -186,8 +188,10 @@ async function getPlatformContracts() {
           ? Number(c.quantityPrecision)
           : null;
       const step = Number(c.stepSize || 0);
+      const minNotional = Number(c.minNotional || c.tradeMinUSDT || 0);
       contractSpecsMap.set(c.symbol, {
         minQty: Number(c.tradeMinQuantity || c.minQty || 0),
+        minNotional: Number.isFinite(minNotional) ? minNotional : 0,
         stepSize: step,
         quantityPrecision: Number.isFinite(prec) ? prec : null
       });
@@ -217,6 +221,7 @@ function getContractSpec(symbol) {
   return (
     contractSpecsMap.get(symbol) || {
       minQty: 0,
+      minNotional: 0,
       stepSize: 0,
       quantityPrecision: null
     }
@@ -230,7 +235,7 @@ function normalizeOrderQuantity(symbol, rawQty) {
   const spec = getContractSpec(symbol);
   if (Number.isInteger(spec.quantityPrecision) && spec.quantityPrecision >= 0) {
     const factor = Math.pow(10, spec.quantityPrecision);
-    return Math.floor(qty * factor) / factor;
+    return Number((Math.floor(qty * factor) / factor).toFixed(spec.quantityPrecision));
   }
 
   if (spec.stepSize > 0 && spec.stepSize < 1) {
@@ -395,25 +400,30 @@ async function placeOrder({ symbol, side, positionSide, quantity, reduceOnly = f
 
   const posSideCandidates = Array.from(new Set(['BOTH', positionSide].filter(Boolean)));
   let lastErr = null;
+  let attemptedPayload = null;
 
   for (const ps of posSideCandidates) {
-    try {
-      const params = {
-        symbol,
-        side,
-        positionSide: ps,
-        type: 'MARKET',
-        quantity: formattedQty
-      };
-      if (reduceOnly) params.reduceOnly = 'true';
+    const params = {
+      symbol,
+      side,
+      positionSide: ps,
+      type: 'MARKET',
+      quantity: formattedQty
+    };
+    if (reduceOnly) params.reduceOnly = 'true';
+    attemptedPayload = params;
 
-      return await bingxRequest('POST', '/openApi/swap/v2/trade/order', params);
+    try {
+      const data = await bingxRequest('POST', '/openApi/swap/v2/trade/order', params);
+      return { data, payload: params };
     } catch (err) {
-      lastErr = err;
+      lastErr = new Error(`${err.message} | payload=${JSON.stringify(params)}`);
     }
   }
 
-  throw lastErr || new Error('رفضت BingX إرسال الأمر');
+  const finalErr = lastErr || new Error('رفضت BingX إرسال الأمر');
+  finalErr.attemptedPayload = attemptedPayload;
+  throw finalErr;
 }
 
 function calculateFullCapitalQuantity(availableBalance, leverage, price, safetyBuffer) {
@@ -723,12 +733,15 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
 
   let holdOrSkipReason = null;
   let bingxOrderError = null;
+  let lastOrderPayload = null;
 
   const baseDiag = {
     calculatedQty: formattedQty,
     notionalUSDT,
     minQtySpec: spec.minQty,
-    quantityPrecisionSpec: spec.quantityPrecision
+    minNotionalSpec: spec.minNotional,
+    quantityPrecisionSpec: spec.quantityPrecision,
+    lastOrderPayload
   };
 
   if (decision.action === 'CLOSE') {
@@ -750,13 +763,14 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
 
     try {
       const closeSide = posToClose.side === 'LONG' ? 'SELL' : 'BUY';
-      await placeOrder({
+      const orderRes = await placeOrder({
         symbol: posToClose.symbol,
         side: closeSide,
         positionSide: posToClose.side,
         quantity: posToClose.positionAmt,
         reduceOnly: true
       });
+      lastOrderPayload = orderRes.payload;
 
       return {
         result: {
@@ -770,12 +784,14 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           ...baseDiag,
           calculatedQty: posToClose.positionAmt,
           notionalUSDT: Number((posToClose.positionAmt * markPrice).toFixed(4)),
+          lastOrderPayload,
           holdOrSkipReason: null,
           bingxOrderError: null
         }
       };
     } catch (err) {
       bingxOrderError = err.message;
+      lastOrderPayload = err.attemptedPayload || null;
       holdOrSkipReason = `فشل إغلاق الصفقة الحقيقية على BingX: ${err.message}`;
       return {
         result: {
@@ -790,6 +806,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           ...baseDiag,
           calculatedQty: posToClose.positionAmt,
           notionalUSDT: Number((posToClose.positionAmt * markPrice).toFixed(4)),
+          lastOrderPayload,
           holdOrSkipReason,
           bingxOrderError
         }
@@ -868,12 +885,13 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
         console.warn(`تنبيه ضبط الرافعة [${targetSymbol}] (${chosenLeverage}x):`, levErr.message);
       }
 
-      await placeOrder({
+      const orderRes = await placeOrder({
         symbol: targetSymbol,
         side: orderSide,
         positionSide,
         quantity: formattedQty
       });
+      lastOrderPayload = orderRes.payload;
 
       return {
         result: {
@@ -882,10 +900,11 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           leverage: chosenLeverage,
           markPrice
         },
-        diag: { ...baseDiag, holdOrSkipReason: null, bingxOrderError: null }
+        diag: { ...baseDiag, lastOrderPayload, holdOrSkipReason: null, bingxOrderError: null }
       };
     } catch (err) {
       bingxOrderError = err.message;
+      lastOrderPayload = err.attemptedPayload || null;
       holdOrSkipReason = `رفضت BingX تنفيذ أمر ${decision.action} على ${targetSymbol} (قيمة الصفقة ~${notionalUSDT} USDT): ${err.message}`;
       return {
         result: {
@@ -896,7 +915,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
           action: 'HOLD',
           reason: `${decision.reason} | ${holdOrSkipReason}`
         },
-        diag: { ...baseDiag, holdOrSkipReason, bingxOrderError }
+        diag: { ...baseDiag, lastOrderPayload, holdOrSkipReason, bingxOrderError }
       };
     }
   }
@@ -1016,7 +1035,9 @@ async function runBotCycle() {
       calculatedQty: diag.calculatedQty,
       notionalUSDT: diag.notionalUSDT,
       minQtySpec: diag.minQtySpec,
+      minNotionalSpec: diag.minNotionalSpec,
       quantityPrecisionSpec: diag.quantityPrecisionSpec,
+      lastOrderPayload: diag.lastOrderPayload,
       marketPrice: primaryPrice,
       openPositionsCount: positions.length,
       holdOrSkipReason: diag.holdOrSkipReason,
