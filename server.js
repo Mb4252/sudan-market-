@@ -117,64 +117,110 @@ let lastDiagnostics = {
   aiErrors: []
 };
 
+function serializeBingXValue(value) {
+  if (value !== null && typeof value === 'object') {
+    return JSON.stringify(value);
+  }
+  return String(value);
+}
+
 function signBingXParams(params = {}) {
   const cleanParams = Object.entries(params)
-    .filter(([, v]) => v !== undefined && v !== null && v !== '')
-    .sort(([a], [b]) => a.localeCompare(b));
+    .filter(([, value]) => value !== undefined && value !== null && value !== '')
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 
-  const queryString = cleanParams
-    .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`)
+  // التوقيع على القيم الأصلية دون URL encoding
+  const canonical = cleanParams
+    .map(([key, value]) => `${key}=${serializeBingXValue(value)}`)
     .join('&');
 
   const signature = crypto
     .createHmac('sha256', BINGX_API_SECRET)
-    .update(queryString)
+    .update(canonical)
     .digest('hex');
 
-  return {
-    queryString: queryString ? `${queryString}&signature=${signature}` : `signature=${signature}`,
-    signature
-  };
+  return { canonical, signature };
 }
 
 async function bingxRequest(method, endpoint, params = {}, signed = true) {
   const requestParams = { ...params };
+
   if (signed) {
     requestParams.timestamp = Date.now();
     requestParams.recvWindow = 5000;
   }
 
-  const { queryString } = signed
-    ? signBingXParams(requestParams)
-    : {
-        queryString: Object.entries(requestParams)
-          .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`)
-          .join('&')
-      };
+  const headers = {
+    'Content-Type': 'application/x-www-form-urlencoded',
+    'X-SOURCE-KEY': 'BX-AI-SKILL'
+  };
 
-  const url = `${BINGX_BASE_URL}${endpoint}${queryString ? `?${queryString}` : ''}`;
-  const headers = { 'Content-Type': 'application/json' };
-  if (signed) headers['X-BX-APIKEY'] = BINGX_API_KEY;
-
-  let res;
-  try {
-    res = await fetch(url, { method, headers });
-  } catch (netErr) {
-    throw new Error(`فشل الاتصال بشبكة BingX [${endpoint}]: ${netErr.message}`);
+  if (signed) {
+    headers['X-BX-APIKEY'] = BINGX_API_KEY;
   }
 
-  const text = await res.text();
+  let url = `${BINGX_BASE_URL}${endpoint}`;
+  let body;
+
+  if (signed) {
+    const { canonical, signature } = signBingXParams(requestParams);
+
+    if (method === 'GET' || method === 'DELETE') {
+      const query = new URLSearchParams();
+
+      for (const [key, value] of Object.entries(requestParams)) {
+        query.append(key, serializeBingXValue(value));
+      }
+
+      query.append('signature', signature);
+      url += `?${query.toString()}`;
+    } else {
+      const form = new URLSearchParams();
+
+      for (const [key, value] of Object.entries(requestParams)) {
+        form.append(key, serializeBingXValue(value));
+      }
+
+      form.append('signature', signature);
+      body = form.toString();
+    }
+  } else if (Object.keys(requestParams).length) {
+    const query = new URLSearchParams();
+
+    for (const [key, value] of Object.entries(requestParams)) {
+      query.append(key, serializeBingXValue(value));
+    }
+
+    url += `?${query.toString()}`;
+  }
+
+  let response;
+
+  try {
+    response = await fetch(url, {
+      method,
+      headers,
+      ...(body !== undefined ? { body } : {})
+    });
+  } catch (error) {
+    throw new Error(`فشل الاتصال بـ BingX [${endpoint}]: ${error.message}`);
+  }
+
+  const responseText = await response.text();
 
   let json;
+
   try {
-    json = JSON.parse(text);
+    json = JSON.parse(responseText);
   } catch {
-    throw new Error(`رد غير صالح من BingX (${res.status}): ${text}`);
+    throw new Error(
+      `رد غير صالح من BingX (${response.status}): ${responseText}`
+    );
   }
 
-  if (!res.ok || (json.code !== undefined && Number(json.code) !== 0)) {
+  if (!response.ok || Number(json.code) !== 0) {
     throw new Error(
-      `خطأ من BingX [${endpoint}]: code=${json.code ?? res.status} msg=${json.msg || text}`
+      `خطأ من BingX [${endpoint}]: code=${json.code ?? response.status} msg=${json.msg || responseText}`
     );
   }
 
@@ -188,79 +234,177 @@ async function getPositionMode() {
     {}
   );
 
-  return data?.dualSidePosition === true ||
-    String(data?.dualSidePosition).toLowerCase() === 'true';
+  const value = data?.dualSidePosition;
+
+  if (typeof value !== 'boolean') {
+    throw new Error(
+      `تعذر تحديد وضع الحساب من BingX: ${JSON.stringify(data)}`
+    );
+  }
+
+  return value;
 }
 
 async function getPlatformContracts() {
-  const data = await bingxRequest('GET', '/openApi/swap/v2/quote/contracts', {}, false);
+  const data = await bingxRequest(
+    'GET',
+    '/openApi/swap/v2/quote/contracts',
+    {},
+    false
+  );
+
   const list = Array.isArray(data) ? data : [];
 
+  contractSpecsMap.clear();
+
   for (const c of list) {
-    if (c.symbol) {
-      const prec =
-        c.quantityPrecision !== undefined && c.quantityPrecision !== null
-          ? Number(c.quantityPrecision)
-          : null;
-      const step = Number(c.stepSize || 0);
-      const minNotional = Number(c.minNotional || c.tradeMinUSDT || 0);
-      contractSpecsMap.set(c.symbol, {
-        minQty: Number(c.tradeMinQuantity || c.minQty || 0),
-        minNotional: Number.isFinite(minNotional) ? minNotional : 0,
-        stepSize: step,
-        quantityPrecision: Number.isInteger(prec) ? prec : null
-      });
-    }
+    if (!c.symbol) continue;
+
+    const precision = Number(c.quantityPrecision);
+    const stepSize = Number(c.stepSize || 0);
+
+    contractSpecsMap.set(c.symbol, {
+      minQty: Number(c.tradeMinQuantity || c.minQty || 0),
+      minNotional: Number(
+        c.minNotional || c.tradeMinUSDT || 0
+      ),
+      stepSize: Number.isFinite(stepSize) ? stepSize : 0,
+      quantityPrecision:
+        Number.isInteger(precision) && precision >= 0
+          ? precision
+          : null,
+      status: c.status,
+      raw: c
+    });
   }
 
   const active = list.filter((c) => {
-    const statusOk =
-      c.status === undefined ||
-      Number(c.status) === 1 ||
-      String(c.status).toUpperCase() === 'ACTIVE' ||
-      String(c.status).toUpperCase() === 'TRADING';
-    return Boolean(c.symbol) && statusOk;
+    const status = String(c.status ?? '').toUpperCase();
+
+    return (
+      c.symbol &&
+      (
+        c.status === undefined ||
+        Number(c.status) === 1 ||
+        status === 'ACTIVE' ||
+        status === 'TRADING'
+      )
+    );
   });
 
   active.sort((a, b) => {
     const aUsdt = String(a.symbol).endsWith('-USDT') ? 1 : 0;
     const bUsdt = String(b.symbol).endsWith('-USDT') ? 1 : 0;
-    if (bUsdt !== aUsdt) return bUsdt - aUsdt;
-    return String(a.symbol).localeCompare(String(b.symbol));
+
+    return bUsdt - aUsdt ||
+      String(a.symbol).localeCompare(String(b.symbol));
   });
 
-  return active.slice(0, SCAN_CANDIDATES_LIMIT).map((c) => c.symbol);
+  return active
+    .slice(0, SCAN_CANDIDATES_LIMIT)
+    .map((c) => c.symbol);
 }
 
 function getContractSpec(symbol) {
-  return (
-    contractSpecsMap.get(symbol) || {
-      minQty: 0,
-      minNotional: 0,
-      stepSize: 0,
-      quantityPrecision: null
-    }
-  );
+  return contractSpecsMap.get(symbol) || {
+    minQty: 0,
+    minNotional: 0,
+    stepSize: 0,
+    quantityPrecision: null,
+    status: null,
+    raw: null
+  };
 }
 
 function normalizeOrderQuantity(symbol, rawQty) {
   const qty = Number(rawQty);
+
   if (!Number.isFinite(qty) || qty <= 0) return 0;
 
   const spec = getContractSpec(symbol);
-  if (Number.isInteger(spec.quantityPrecision) && spec.quantityPrecision >= 0) {
-    const factor = Math.pow(10, spec.quantityPrecision);
-    return Number((Math.floor(qty * factor) / factor).toFixed(spec.quantityPrecision));
-  }
 
-  if (spec.stepSize > 0 && spec.stepSize < 1) {
+  let normalized;
+
+  // أولوية خطوة الكمية الفعلية
+  if (spec.stepSize > 0) {
     const step = spec.stepSize;
-    const floored = Math.floor(qty / step) * step;
-    const decimals = Math.max(0, Math.min(8, String(step).split('.')[1]?.length || 4));
-    return Number(floored.toFixed(decimals));
+    const precision = Math.min(
+      12,
+      Math.max(0, (String(step).split('.')[1] || '').length)
+    );
+
+    normalized = Number(
+      (Math.floor((qty + step * 1e-10) / step) * step)
+        .toFixed(precision)
+    );
+  } else if (Number.isInteger(spec.quantityPrecision)) {
+    const factor = Math.pow(10, spec.quantityPrecision);
+
+    normalized = Number(
+      (Math.floor(qty * factor) / factor)
+        .toFixed(spec.quantityPrecision)
+    );
+  } else {
+    normalized = Number(qty.toFixed(8));
   }
 
-  return Number(qty.toFixed(4));
+  return Number.isFinite(normalized) ? normalized : 0;
+}
+
+function validateContractQuantity(symbol, quantity, price) {
+  const spec = getContractSpec(symbol);
+
+  if (!spec.raw) {
+    return {
+      valid: false,
+      reason: `لم يتم تحميل مواصفات العقد ${symbol}`
+    };
+  }
+
+  if (!Number.isFinite(quantity) || quantity <= 0) {
+    return {
+      valid: false,
+      reason: 'الكمية المحسوبة غير صالحة'
+    };
+  }
+
+  if (spec.minQty > 0 && quantity < spec.minQty) {
+    return {
+      valid: false,
+      reason: `الكمية ${quantity} أقل من الحد الأدنى ${spec.minQty}`
+    };
+  }
+
+  const notional = quantity * price;
+
+  if (
+    spec.minNotional > 0 &&
+    notional < spec.minNotional
+  ) {
+    return {
+      valid: false,
+      reason: `قيمة الصفقة ${notional.toFixed(8)} أقل من الحد المالي ${spec.minNotional}`
+    };
+  }
+
+  if (
+    spec.stepSize > 0 &&
+    Math.abs(
+      quantity / spec.stepSize -
+      Math.round(quantity / spec.stepSize)
+    ) > 1e-7
+  ) {
+    return {
+      valid: false,
+      reason: `الكمية لا تتوافق مع خطوة العقد ${spec.stepSize}`
+    };
+  }
+
+  return {
+    valid: true,
+    reason: null,
+    notional
+  };
 }
 
 async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = 12) {
@@ -351,7 +495,15 @@ async function getAllOpenPositions(currentMarkPrice) {
     .filter((p) => Math.abs(Number(p.positionAmt || 0)) > 0)
     .map((p) => {
       const amt = Number(p.positionAmt);
-      const side = p.positionSide || (amt > 0 ? 'LONG' : 'SHORT');
+      const reportedSide = String(p.positionSide || '').toUpperCase();
+
+      const side =
+        reportedSide === 'LONG' || reportedSide === 'SHORT'
+          ? reportedSide
+          : amt > 0
+            ? 'LONG'
+            : 'SHORT';
+
       const entryPrice = Number(p.avgPrice || p.entryPrice || 0);
       const markPrice = Number(p.markPrice || currentMarkPrice || entryPrice);
       const unrealizedPnl = Number(p.unrealizedProfit || 0);
@@ -380,29 +532,79 @@ async function getAllOpenPositions(currentMarkPrice) {
 }
 
 async function setLeverage(symbol, side, leverage) {
-  if (!['BOTH', 'LONG', 'SHORT'].includes(side)) {
-    throw new Error(`وضع الرافعة غير صالح: ${side}`);
+  const hedgeMode = await getPositionMode();
+
+  const correctSide = hedgeMode
+    ? side
+    : 'BOTH';
+
+  if (hedgeMode && !['LONG', 'SHORT'].includes(correctSide)) {
+    throw new Error('اتجاه الرافعة غير صالح في وضع Hedge');
   }
 
-  return await bingxRequest(
+  const lev = Number(leverage);
+
+  if (!Number.isInteger(lev) || lev < 1) {
+    throw new Error(`قيمة الرافعة غير صالحة: ${leverage}`);
+  }
+
+  const result = await bingxRequest(
     'POST',
     '/openApi/swap/v2/trade/leverage',
     {
       symbol,
-      side,
-      leverage: Number(leverage)
+      side: correctSide,
+      leverage: lev
     }
   );
+
+  console.log(
+    `تم ضبط الرافعة: ${symbol} | ${correctSide} | ${lev}x`
+  );
+
+  return result;
 }
 
-async function placeOrder({ symbol, side, positionSide, quantity, reduceOnly = false }) {
+async function placeOrder({
+  symbol,
+  side,
+  positionSide,
+  quantity,
+  reduceOnly = false,
+  hedgeMode
+}) {
   const formattedQty = normalizeOrderQuantity(symbol, quantity);
+
   if (!Number.isFinite(formattedQty) || formattedQty <= 0) {
-    throw new Error(`الكمية المحسوبة (${quantity}) بعد التقريب غير صالحة لفتح الأمر`);
+    throw new Error(`كمية الأمر غير صالحة: ${quantity}`);
   }
 
-  if (!positionSide || !['LONG', 'SHORT', 'BOTH'].includes(positionSide)) {
-    throw new Error(`وضع المركز غير صالح: ${positionSide}`);
+  if (hedgeMode === undefined) {
+    throw new Error('يجب تحديد وضع الحساب قبل إرسال الأمر');
+  }
+
+  const expectedSides = hedgeMode
+    ? ['LONG', 'SHORT']
+    : ['BOTH'];
+
+  if (!expectedSides.includes(positionSide)) {
+    throw new Error(
+      `positionSide=${positionSide} لا يتوافق مع وضع الحساب`
+    );
+  }
+
+  if (!reduceOnly) {
+    const market = await getAdvancedMarketAnalysis(symbol);
+
+    const specCheck = validateContractQuantity(
+      symbol,
+      formattedQty,
+      market.markPrice
+    );
+
+    if (!specCheck.valid) {
+      throw new Error(specCheck.reason);
+    }
   }
 
   const params = {
@@ -412,13 +614,28 @@ async function placeOrder({ symbol, side, positionSide, quantity, reduceOnly = f
     type: 'MARKET',
     quantity: formattedQty
   };
-  if (reduceOnly) params.reduceOnly = 'true';
+
+  // reduceOnly لا يرسل في Hedge Mode
+  if (!hedgeMode && reduceOnly) {
+    params.reduceOnly = 'true';
+  }
 
   try {
-    const data = await bingxRequest('POST', '/openApi/swap/v2/trade/order', params);
-    return { data, payload: params };
+    const data = await bingxRequest(
+      'POST',
+      '/openApi/swap/v2/trade/order',
+      params
+    );
+
+    return {
+      data,
+      payload: params
+    };
   } catch (err) {
-    const finalErr = new Error(`${err.message} | payload=${JSON.stringify(params)}`);
+    const finalErr = new Error(
+      `${err.message} | payload=${JSON.stringify(params)}`
+    );
+
     finalErr.attemptedPayload = params;
     throw finalErr;
   }
@@ -429,18 +646,6 @@ function calculateFullCapitalQuantity(availableBalance, leverage, price, safetyB
   const usableMargin = availableBalance * (1 - safetyBuffer);
   const positionValueUSDT = usableMargin * leverage;
   return positionValueUSDT / price;
-}
-
-function isInsufficientFundsError(errorMsg) {
-  if (!errorMsg) return false;
-  const msg = String(errorMsg).toLowerCase();
-  return (
-    msg.includes('insufficient') ||
-    msg.includes('not enough') ||
-    msg.includes('margin is not enough') ||
-    msg.includes('available margin') ||
-    msg.includes('balance is not enough')
-  );
 }
 
 function parseDecisionJson(rawContent, availableSymbols = []) {
@@ -676,6 +881,7 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
 
 async function executeDecision(decision, { availableBalance, positions, marketMap }) {
   const targetSymbol = decision.symbol || FALLBACK_SYMBOL;
+  const hedgeMode = await getPositionMode();
   const targetMarket =
     marketMap.get(targetSymbol) || (await getAdvancedMarketAnalysis(targetSymbol));
   const markPrice = targetMarket.markPrice;
@@ -683,12 +889,12 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
   const anyOpenPos = positions[0] || null;
 
   const spec = getContractSpec(targetSymbol);
-  let chosenLeverage = decision.leverage || 10;
+  const chosenLeverage = decision.leverage || 10;
   const rawQty = calculateFullCapitalQuantity(
     availableBalance, chosenLeverage, markPrice, SAFETY_BUFFER
   );
-  let formattedQty = normalizeOrderQuantity(targetSymbol, rawQty);
-  let notionalUSDT = Number((formattedQty * markPrice).toFixed(4));
+  const formattedQty = normalizeOrderQuantity(targetSymbol, rawQty);
+  const notionalUSDT = Number((formattedQty * markPrice).toFixed(8));
 
   let holdOrSkipReason = null;
   let bingxOrderError = null;
@@ -717,13 +923,21 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
     }
 
     try {
-      const closeSide = posToClose.side === 'LONG' ? 'SELL' : 'BUY';
+      const closeSide = posToClose.side === 'LONG'
+        ? 'SELL'
+        : 'BUY';
+
+      const closePositionSide = hedgeMode
+        ? posToClose.side
+        : 'BOTH';
+
       const orderRes = await placeOrder({
         symbol: posToClose.symbol,
         side: closeSide,
-        positionSide: posToClose.side,
+        positionSide: closePositionSide,
         quantity: posToClose.positionAmt,
-        reduceOnly: true
+        reduceOnly: !hedgeMode,
+        hedgeMode
       });
       lastOrderPayload = orderRes.payload;
 
@@ -734,7 +948,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
         },
         diag: {
           ...baseDiag, calculatedQty: posToClose.positionAmt,
-          notionalUSDT: Number((posToClose.positionAmt * markPrice).toFixed(4)),
+          notionalUSDT: Number((posToClose.positionAmt * markPrice).toFixed(8)),
           lastOrderPayload, holdOrSkipReason: null, bingxOrderError: null
         }
       };
@@ -750,7 +964,7 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
         },
         diag: {
           ...baseDiag, calculatedQty: posToClose.positionAmt,
-          notionalUSDT: Number((posToClose.positionAmt * markPrice).toFixed(4)),
+          notionalUSDT: Number((posToClose.positionAmt * markPrice).toFixed(8)),
           lastOrderPayload, holdOrSkipReason, bingxOrderError
         }
       };
@@ -759,144 +973,202 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
 
   if (decision.action === 'BUY' || decision.action === 'SELL') {
     if (openPosOnTarget) {
-      holdOrSkipReason = `توجد صفقة ${openPosOnTarget.side} مفتوحة بالفعل على ${targetSymbol}`;
+      holdOrSkipReason =
+        `توجد صفقة ${openPosOnTarget.side} مفتوحة على ${targetSymbol}`;
+
       return {
         result: {
-          ...decision, symbol: targetSymbol,
-          leverage: openPosOnTarget.leverage || chosenLeverage, markPrice,
+          ...decision,
+          symbol: targetSymbol,
+          leverage: openPosOnTarget.leverage || chosenLeverage,
+          markPrice,
           action: 'HOLD',
-          reason: `${holdOrSkipReason}؛ انتظر CLOSE أولاً للخروج السريع أو عكس الاتجاه`
+          reason: holdOrSkipReason
         },
-        diag: { ...baseDiag, holdOrSkipReason, bingxOrderError: null }
+        diag: {
+          ...baseDiag,
+          holdOrSkipReason,
+          bingxOrderError: null
+        }
       };
     }
 
-    if (availableBalance <= 0) {
-      holdOrSkipReason = `الرصيد الحقيقي المتاح (${availableBalance}) يساوي أو أقل من صفر في حساب العقود`;
+    if (availableBalance <= 0 || markPrice <= 0) {
+      holdOrSkipReason = 'الرصيد أو السعر غير صالح';
+
       return {
         result: {
-          ...decision, symbol: targetSymbol, leverage: chosenLeverage, markPrice,
-          action: 'HOLD', reason: holdOrSkipReason
+          ...decision,
+          symbol: targetSymbol,
+          leverage: chosenLeverage,
+          markPrice,
+          action: 'HOLD',
+          reason: holdOrSkipReason
         },
-        diag: { ...baseDiag, holdOrSkipReason, bingxOrderError: null }
+        diag: {
+          ...baseDiag,
+          holdOrSkipReason
+        }
       };
     }
 
-    let hedgeMode = false;
-    try {
-      hedgeMode = await getPositionMode();
-    } catch (modeErr) {
-      console.warn('تعذر جلب وضع المركز، سيتم الاعتماد على BOTH افتراضياً:', modeErr.message);
+    // لا ترفع الرافعة تلقائياً
+    const leverage = Number(chosenLeverage);
+
+    if (!Number.isInteger(leverage) || leverage < 1) {
+      holdOrSkipReason = 'قيمة الرافعة غير صالحة';
+
+      return {
+        result: {
+          ...decision,
+          symbol: targetSymbol,
+          action: 'HOLD',
+          markPrice,
+          reason: holdOrSkipReason
+        },
+        diag: {
+          ...baseDiag,
+          holdOrSkipReason
+        }
+      };
     }
 
     const positionSide = hedgeMode
-      ? (decision.action === 'BUY' ? 'LONG' : 'SHORT')
+      ? decision.action === 'BUY' ? 'LONG' : 'SHORT'
       : 'BOTH';
-    const orderSide = decision.action === 'BUY' ? 'BUY' : 'SELL';
 
-    let lastLeverageError = null;
-    let lastOrderError = null;
-    let attemptedLev = chosenLeverage;
-    let attemptedQty = formattedQty;
-    let attemptedNotional = notionalUSDT;
+    const orderSide = decision.action;
 
-    for (let lev = chosenLeverage; lev <= LEVERAGE_ADAPT_MAX; lev += LEVERAGE_ADAPT_STEP) {
-      const qty = calculateFullCapitalQuantity(availableBalance, lev, markPrice, SAFETY_BUFFER);
-      const normQty = normalizeOrderQuantity(targetSymbol, qty);
-      const ntl = Number((normQty * markPrice).toFixed(4));
+    const rawQty = calculateFullCapitalQuantity(
+      availableBalance,
+      leverage,
+      markPrice,
+      SAFETY_BUFFER
+    );
 
-      if (normQty <= 0) {
-        lastOrderError = `الكمية المحسوبة (${normQty}) غير صالحة عند الرافعة ${lev}x`;
-        continue;
-      }
+    const quantity = normalizeOrderQuantity(
+      targetSymbol,
+      rawQty
+    );
 
-      attemptedLev = lev;
-      attemptedQty = normQty;
-      attemptedNotional = ntl;
+    const notional = Number(
+      (quantity * markPrice).toFixed(8)
+    );
 
-      if (spec.minQty > 0 && normQty < spec.minQty) {
-        holdOrSkipReason = `الكمية أقل من الحد الأدنى للعقد: ${spec.minQty}`;
-        break;
-      }
+    const validation = validateContractQuantity(
+      targetSymbol,
+      quantity,
+      markPrice
+    );
 
-      if (spec.minNotional > 0 && ntl < spec.minNotional) {
-        holdOrSkipReason = `قيمة الصفقة ${ntl} أقل من الحد الأدنى ${spec.minNotional} USDT`;
-        break;
-      }
+    // لا نزيد الكمية لتجاوز الحد الأدنى
+    if (!validation.valid) {
+      holdOrSkipReason =
+        `${validation.reason}؛ سيتم تخطي العملة دون فتح صفقة`;
 
-      try {
-        await setLeverage(targetSymbol, positionSide, lev);
-      } catch (levErr) {
-        lastLeverageError = levErr.message;
-        console.warn(`تنبيه ضبط الرافعة [${targetSymbol}] (${lev}x):`, levErr.message);
-      }
-
-      try {
-        const orderRes = await placeOrder({
+      return {
+        result: {
+          ...decision,
           symbol: targetSymbol,
-          side: orderSide,
-          positionSide,
-          quantity: normQty
-        });
-
-        chosenLeverage = lev;
-        formattedQty = normQty;
-        notionalUSDT = ntl;
-        lastOrderPayload = orderRes.payload;
-
-        return {
-          result: {
-            ...decision, symbol: targetSymbol, leverage: lev, markPrice,
-            reason: `${decision.reason} (تكيف الرافعة إلى ${lev}x)`
-          },
-          diag: {
-            ...baseDiag,
-            calculatedQty: formattedQty,
-            notionalUSDT,
-            lastOrderPayload,
-            holdOrSkipReason: null,
-            bingxOrderError: null
-          }
-        };
-      } catch (orderErr) {
-        lastOrderError = orderErr.message;
-
-        if (!isInsufficientFundsError(orderErr.message)) {
-          holdOrSkipReason = `رفضت BingX تنفيذ أمر ${decision.action} على ${targetSymbol} (قيمة الصفقة ~${ntl} USDT): ${orderErr.message}`;
-          return {
-            result: {
-              ...decision, symbol: targetSymbol, leverage: lev, markPrice,
-              action: 'HOLD', reason: `${decision.reason} | ${holdOrSkipReason}`
-            },
-            diag: {
-              ...baseDiag, calculatedQty: normQty, notionalUSDT: ntl,
-              lastOrderPayload: orderErr.attemptedPayload || null,
-              holdOrSkipReason, bingxOrderError: orderErr.message
-            }
-          };
+          leverage,
+          markPrice,
+          action: 'HOLD',
+          reason: holdOrSkipReason
+        },
+        diag: {
+          ...baseDiag,
+          calculatedQty: quantity,
+          notionalUSDT: notional,
+          holdOrSkipReason,
+          lastOrderPayload: null,
+          bingxOrderError: null
         }
-
-        console.log(
-          `⚠️ رصيد غير كافٍ عند ${lev}x (${normQty} ≈ ${ntl} USDT)، جاري رفع الرافعة إلى ${lev + LEVERAGE_ADAPT_STEP}x...`
-        );
-      }
+      };
     }
 
-    if (!holdOrSkipReason) {
-      holdOrSkipReason = `فشلت جميع محاولات فتح الصفقة حتى الرافعة ${LEVERAGE_ADAPT_MAX}x. آخر خطأ: ${lastOrderError || lastLeverageError || 'غير معروف'}`;
+    // ضبط الرافعة شرط أساسي قبل فتح الصفقة
+    try {
+      await setLeverage(
+        targetSymbol,
+        positionSide,
+        leverage
+      );
+    } catch (levErr) {
+      holdOrSkipReason =
+        `تم إلغاء فتح الصفقة لأن ضبط الرافعة فشل: ${levErr.message}`;
+
+      return {
+        result: {
+          ...decision,
+          symbol: targetSymbol,
+          leverage,
+          markPrice,
+          action: 'HOLD',
+          reason: holdOrSkipReason
+        },
+        diag: {
+          ...baseDiag,
+          calculatedQty: quantity,
+          notionalUSDT: notional,
+          holdOrSkipReason,
+          bingxOrderError: levErr.message
+        }
+      };
     }
 
-    return {
-      result: {
-        ...decision, symbol: targetSymbol, leverage: attemptedLev, markPrice,
-        action: 'HOLD', reason: `${decision.reason} | ${holdOrSkipReason}`
-      },
-      diag: {
-        ...baseDiag, calculatedQty: attemptedQty, notionalUSDT: attemptedNotional,
-        lastOrderPayload, holdOrSkipReason,
-        bingxOrderError: lastOrderError || lastLeverageError
-      }
-    };
+    try {
+      const orderRes = await placeOrder({
+        symbol: targetSymbol,
+        side: orderSide,
+        positionSide,
+        quantity,
+        hedgeMode
+      });
+
+      return {
+        result: {
+          ...decision,
+          symbol: targetSymbol,
+          leverage,
+          markPrice,
+          action: decision.action,
+          reason: `${decision.reason} | تم قبول طلب BingX`
+        },
+        diag: {
+          ...baseDiag,
+          calculatedQty: quantity,
+          notionalUSDT: notional,
+          lastOrderPayload: orderRes.payload,
+          holdOrSkipReason: null,
+          bingxOrderError: null
+        }
+      };
+    } catch (orderErr) {
+      bingxOrderError = orderErr.message;
+      lastOrderPayload = orderErr.attemptedPayload || null;
+
+      holdOrSkipReason =
+        `رفض BingX فتح الصفقة: ${orderErr.message}`;
+
+      return {
+        result: {
+          ...decision,
+          symbol: targetSymbol,
+          leverage,
+          markPrice,
+          action: 'HOLD',
+          reason: holdOrSkipReason
+        },
+        diag: {
+          ...baseDiag,
+          calculatedQty: quantity,
+          notionalUSDT: notional,
+          lastOrderPayload,
+          holdOrSkipReason,
+          bingxOrderError
+        }
+      };
+    }
   }
 
   holdOrSkipReason = `قرار الذكاء الاصطناعي هو HOLD: ${decision.reason}`;
@@ -1044,21 +1316,99 @@ app.get('/api/diagnostics', (req, res) => {
 
 app.get('/api/contract-info', async (req, res) => {
   try {
-    const sym = String(req.query.symbol || botState.activeSymbol || FALLBACK_SYMBOL).toUpperCase();
-    const data = await bingxRequest('GET', '/openApi/swap/v2/quote/contracts', {}, false);
-    const list = Array.isArray(data) ? data : [];
-    const found = list.find((c) => String(c.symbol).toUpperCase() === sym);
+    const symbol = String(
+      req.query.symbol || botState.activeSymbol || FALLBACK_SYMBOL
+    ).toUpperCase();
 
-    if (!found) return res.status(404).json({ ok: false, error: `العقد ${sym} غير موجود` });
+    const data = await bingxRequest(
+      'GET',
+      '/openApi/swap/v2/quote/contracts',
+      {},
+      false
+    );
+
+    const list = Array.isArray(data) ? data : [];
+
+    const contract = list.find(
+      c => String(c.symbol).toUpperCase() === symbol
+    );
+
+    if (!contract) {
+      return res.status(404).json({
+        ok: false,
+        error: `العقد ${symbol} غير موجود`
+      });
+    }
+
+    const spec = getContractSpec(symbol);
 
     res.json({
-      ok: true, symbol: found.symbol, status: found.status,
-      quantityPrecision: found.quantityPrecision, pricePrecision: found.pricePrecision,
-      tradeMinQuantity: found.tradeMinQuantity, minQty: found.minQty,
-      stepSize: found.stepSize, raw: found
+      ok: true,
+      symbol,
+      contractStatus: contract.status,
+      quantityPrecision: spec.quantityPrecision,
+      pricePrecision: contract.pricePrecision,
+      minQty: spec.minQty,
+      tradeMinQuantity: contract.tradeMinQuantity,
+      stepSize: spec.stepSize,
+      minNotional: spec.minNotional,
+      raw: contract
     });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
+
+  } catch (error) {
+    res.status(500).json({
+      ok: false,
+      error: error.message
+    });
+  }
+});
+
+app.get('/api/bingx-check', async (req, res) => {
+  try {
+    const symbol = String(
+      req.query.symbol || '1INCH-USDT'
+    ).toUpperCase();
+
+    const hedgeMode = await getPositionMode();
+
+    const contract = await bingxRequest(
+      'GET',
+      '/openApi/swap/v2/quote/contracts',
+      {},
+      false
+    );
+
+    const found = Array.isArray(contract)
+      ? contract.find(c => c.symbol === symbol)
+      : null;
+
+    if (!found) {
+      throw new Error(`العقد ${symbol} غير موجود`);
+    }
+
+    const leverageInfo = await bingxRequest(
+      'GET',
+      '/openApi/swap/v2/trade/leverage',
+      { symbol }
+    );
+
+    const market = await getAdvancedMarketAnalysis(symbol);
+
+    res.json({
+      ok: true,
+      symbol,
+      positionMode: hedgeMode ? 'HEDGE' : 'ONE_WAY',
+      requiredLeverageSide: hedgeMode ? 'LONG/SHORT' : 'BOTH',
+      marketPrice: market.markPrice,
+      contract: getContractSpec(symbol),
+      leverageInfo
+    });
+
+  } catch (error) {
+    res.status(500).json({
+      ok: false,
+      error: error.message
+    });
   }
 });
 
