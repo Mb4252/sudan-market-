@@ -28,7 +28,10 @@ const BINGX_ENV = (process.env.BINGX_ENV || 'live').toLowerCase();
 // إعدادات التشغيل والتحليل
 const FALLBACK_SYMBOL = process.env.SYMBOL || 'BTC-USDT';
 const TIMEFRAME = process.env.TIMEFRAME || '1m';
+const HTF_TIMEFRAME = process.env.HTF_TIMEFRAME || '5m';
+const STRICT_HTF_ONLY = String(process.env.STRICT_HTF_ONLY || 'true').toLowerCase() !== 'false';
 const KLINES_LIMIT = Number(process.env.KLINES_LIMIT || 35);
+const HTF_KLINES_LIMIT = Number(process.env.HTF_KLINES_LIMIT || 35);
 const SCAN_CANDIDATES_LIMIT = Number(process.env.SCAN_CANDIDATES_LIMIT || 20);
 const MIN_24H_QUOTE_VOLUME = Number(process.env.MIN_24H_QUOTE_VOLUME || 100000);
 const MAX_OPEN_POSITIONS = Number(process.env.MAX_OPEN_POSITIONS || 1);
@@ -95,8 +98,10 @@ const topGainersMap = new Map();
 
 let botState = {
   env: BINGX_ENV,
-  mode: 'advanced-analysis-no-loss-sell',
+  mode: 'mtf-scalp-no-loss-sell',
   timeframe: TIMEFRAME,
+  htfTimeframe: HTF_TIMEFRAME,
+  strictHtfOnly: STRICT_HTF_ONLY,
   activeSymbol: FALLBACK_SYMBOL,
   leverage: null,
   lastUpdate: new Date().toISOString(),
@@ -255,7 +260,6 @@ async function getPositionMode() {
 }
 
 async function getPlatformContracts() {
-  // جلب جميع العقود النشطة
   const contractData = await bingxRequest(
     'GET',
     '/openApi/swap/v2/quote/contracts',
@@ -309,7 +313,6 @@ async function getPlatformContracts() {
     }
   }
 
-  // جلب إحصائيات ارتفاع وانخفاض جميع عقود Futures
   const tickerData = await bingxRequest(
     'GET',
     '/openApi/swap/v2/quote/ticker',
@@ -440,7 +443,7 @@ function validateContractQuantity(symbol, quantity, price) {
   return { valid: true, reason: null, notional };
 }
 
-// --- دوال التحليل الفني المتقدم ---
+// --- دوال التحليل الفني المتقدم وتأكيد الفريم الأعلى ---
 function calculateEMA(values, period) {
   if (!Array.isArray(values) || values.length === 0) return null;
   const k = 2 / (period + 1);
@@ -508,7 +511,7 @@ function calculateVWAP(candles) {
   return volSum > 0 ? pvSum / volSum : candles[candles.length - 1]?.close || 0;
 }
 
-async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = KLINES_LIMIT) {
+async function fetchCandles(symbol, interval, limit) {
   const data = await bingxRequest(
     'GET',
     '/openApi/swap/v2/quote/klines',
@@ -532,6 +535,110 @@ async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = K
     candles.reverse();
   }
 
+  return candles;
+}
+
+async function getHigherTimeframeBias(symbol, htfInterval = HTF_TIMEFRAME, limit = HTF_KLINES_LIMIT) {
+  const candles = await fetchCandles(symbol, htfInterval, limit);
+  if (!candles.length) {
+    return {
+      timeframe: htfInterval,
+      bias: 'HTF_NEUTRAL',
+      emaTrend: 'NEUTRAL',
+      vwapBias: 'NEUTRAL',
+      rsi: 50,
+      mom3Pct: 0
+    };
+  }
+
+  const last = candles[candles.length - 1];
+  const third = candles[candles.length - 3] || candles[0];
+  const closes = candles.map((c) => c.close);
+  const emaFast = calculateEMA(closes, 9);
+  const emaSlow = calculateEMA(closes, 21);
+  const vwap = calculateVWAP(candles);
+  const rsi = calculateRSI(closes, 14);
+  const mom3Pct = third.close > 0 ? ((last.close - third.close) / third.close) * 100 : 0;
+
+  const emaTrend =
+    emaFast && emaSlow
+      ? emaFast > emaSlow * 1.0008
+        ? 'BULLISH'
+        : emaFast < emaSlow * 0.9992
+          ? 'BEARISH'
+          : 'NEUTRAL'
+      : 'NEUTRAL';
+
+  const vwapBias =
+    vwap > 0 ? (last.close > vwap ? 'ABOVE_VWAP' : 'BELOW_VWAP') : 'NEUTRAL';
+
+  let bullScore = 0;
+  let bearScore = 0;
+
+  if (emaTrend === 'BULLISH') bullScore += 1;
+  if (emaTrend === 'BEARISH') bearScore += 1;
+  if (vwapBias === 'ABOVE_VWAP') bullScore += 1;
+  if (vwapBias === 'BELOW_VWAP') bearScore += 1;
+  if (mom3Pct > 0.15) bullScore += 1;
+  if (mom3Pct < -0.15) bearScore += 1;
+
+  const bias =
+    bullScore >= 2 && bullScore > bearScore
+      ? 'HTF_BULLISH'
+      : bearScore >= 2 && bearScore > bullScore
+        ? 'HTF_BEARISH'
+        : 'HTF_NEUTRAL';
+
+  return {
+    timeframe: htfInterval,
+    bias,
+    emaTrend,
+    vwapBias,
+    rsi,
+    mom3Pct: Number(mom3Pct.toFixed(3))
+  };
+}
+
+function checkHtfAlignment(action, htf) {
+  const bias = htf?.bias || 'HTF_NEUTRAL';
+  const tfLabel = htf?.timeframe || HTF_TIMEFRAME;
+
+  if (action === 'BUY') {
+    if (bias !== 'HTF_BULLISH') {
+      return {
+        allowed: false,
+        reason: `تم منع فتح BUY لأن الفريم الأعلى (${tfLabel}) ليس HTF_BULLISH (الحالة الحالية: ${bias})`
+      };
+    }
+    return { allowed: true, reason: null };
+  }
+
+  if (action === 'SELL') {
+    if (bias !== 'HTF_BEARISH') {
+      return {
+        allowed: false,
+        reason: `تم منع فتح SELL لأن الفريم الأعلى (${tfLabel}) ليس HTF_BEARISH (الحالة الحالية: ${bias})`
+      };
+    }
+    return { allowed: true, reason: null };
+  }
+
+  return { allowed: true, reason: null };
+}
+
+async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = KLINES_LIMIT) {
+  const [candles, htf] = await Promise.all([
+    fetchCandles(symbol, interval, limit),
+    getHigherTimeframeBias(symbol, HTF_TIMEFRAME, HTF_KLINES_LIMIT).catch(() => ({
+      timeframe: HTF_TIMEFRAME,
+      bias: 'HTF_NEUTRAL',
+      emaTrend: 'NEUTRAL',
+      vwapBias: 'NEUTRAL',
+      rsi: 50,
+      mom3Pct: 0
+    }))
+  ]);
+
   const gainInfo = topGainersMap.get(symbol) || {
     rank: null,
     change24hPct: 0,
@@ -539,7 +646,7 @@ async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = K
   };
 
   if (!candles.length) {
-    return { symbol, markPrice: 0, gain24h: gainInfo, candles: [], metrics: null };
+    return { symbol, markPrice: 0, gain24h: gainInfo, htf, candles: [], metrics: null };
   }
 
   const last = candles[candles.length - 1];
@@ -587,12 +694,24 @@ async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = K
   const vwapBias =
     vwap > 0 ? (last.close > vwap ? 'ABOVE_VWAP' : 'BELOW_VWAP') : 'NEUTRAL';
 
+  const htfAligned =
+    (mom1Pct > 0 && htf.bias === 'HTF_BULLISH') ||
+    (mom1Pct < 0 && htf.bias === 'HTF_BEARISH');
+  const htfConflict =
+    (mom1Pct > 0.1 && htf.bias === 'HTF_BEARISH') ||
+    (mom1Pct < -0.1 && htf.bias === 'HTF_BULLISH');
+  const overextended = rsi >= 78 || rsi <= 22;
+
   const scalpScore = Number(
-    (
+    Math.max(
+      0,
       Math.abs(mom1Pct) * 1.4 +
-      Math.abs(mom3Pct) * 0.9 +
-      Math.max(0, volSpike - 1) * 1.2 +
-      (emaTrend !== 'NEUTRAL' ? 0.5 : 0)
+        Math.abs(mom3Pct) * 0.9 +
+        Math.max(0, volSpike - 1) * 1.2 +
+        (emaTrend !== 'NEUTRAL' ? 0.5 : 0) +
+        (htfAligned ? 1.1 : 0) -
+        (htfConflict ? 1.2 : 0) -
+        (overextended ? 0.8 : 0)
     ).toFixed(3)
   );
 
@@ -600,6 +719,7 @@ async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = K
     symbol,
     markPrice: last.close,
     gain24h: gainInfo,
+    htf,
     candles: candles.slice(-5).map((c) => ({
       o: c.open,
       h: c.high,
@@ -620,6 +740,12 @@ async function getAdvancedMarketAnalysis(symbol, interval = TIMEFRAME, limit = K
       atrPct: Number(atrPct.toFixed(3)),
       emaTrend,
       vwapBias,
+      htfTimeframe: htf.timeframe,
+      htfBias: htf.bias,
+      htfEma: htf.emaTrend,
+      htfVwap: htf.vwapBias,
+      htfRsi: htf.rsi,
+      htfMom3Pct: htf.mom3Pct,
       scalpScore
     }
   };
@@ -798,7 +924,7 @@ function parseDecisionJson(rawContent, availableSymbols = []) {
     action,
     symbol: chosenSymbol,
     leverage,
-    reason: parsed.reason || 'قرار مبني على التحليل الفني المتقدم'
+    reason: parsed.reason || 'قرار مبني على التحليل الفني وتأكيد الفريم الأعلى'
   };
 }
 
@@ -959,38 +1085,27 @@ async function callOpenAICompatibleProvider({
 async function askAIWithTripleFallback(payload, availableSymbols) {
   const systemPrompt = `أنت محلل كمي ومتداول عقود آجلة محترف على BingX.
 
-مهمتك تحليل أفضل العملات المرشحة في سوق USDT Futures واختيار أفضل فرصة سكالبينج واحدة فقط.
+مهمتك تحليل أفضل العملات المرشحة في سوق USDT Futures عبر مقارنة الإطار الزمني الأساسي (tf) مع الإطار الزمني الأعلى (htf) واختيار أفضل فرصة سكالبينج واحدة فقط.
 
 لكل عملة تتوفر البيانات التالية:
-- ترتيب ارتفاع العملة خلال 24 ساعة.
-- نسبة ارتفاعها خلال 24 ساعة.
-- حجم التداول بالدولار.
+- ترتيب ونسبة ارتفاع 24 ساعة وحجم التداول بالدولار.
 - الحد الأقصى المسموح للرافعة على العملة (maxLeverage).
-- RSI.
-- EMA trend.
-- VWAP.
-- ATR.
-- الزخم خلال شمعة وثلاث شمعات.
-- قفزة حجم التداول.
-- موقع السعر في النطاق.
-- اختلال الذيول.
+- مؤشرات الفريم الأساسي: RSI، EMA trend، VWAP، ATR، الزخم خلال شمعة وثلاث شمعات، قفزة حجم التداول، موقع السعر في النطاق، اختلال الذيول.
+- مؤشرات الفريم الأعلى: htfBias، htfEma، htfVwap، htfRsi، htfMom3Pct.
 - درجة السكالبينج (scalpScore).
 
-قواعد التحليل:
+شروط الدخول وقواعد التحليل:
 
-1. افحص جميع العملات المرشحة ولا تختَر العملة الأولى تلقائياً.
-2. لا تعتمد على ارتفاع 24 ساعة وحده.
-3. افحص توافق الاتجاه والزخم وحجم التداول.
-4. تجنب الدخول بعد صعود حاد إذا ظهرت علامات إنهاك أو انعكاس.
-5. اختر BUY عندما تكون فرصة الصعود قوية.
-6. اختر SELL عندما تكون فرصة الهبوط قوية، حتى لو كانت العملة من العملات الصاعدة خلال 24 ساعة.
-7. لا تدخل في عملة ذات سيولة ضعيفة أو تذبذب غير مناسب.
-8. افحص المراكز المفتوحة وتجنب فتح مركز مكرر على العملة نفسها.
-9. إذا لم توجد فرصة واضحة، أعد HOLD.
-10. اختر فرصة واحدة فقط في كل دورة.
-11. لا تختر رمزاً غير موجود في قائمة candidates.
-12. اختر رافعة 10x أو أكبر حسب قوة الفرصة والحد الأقصى المتاح للعملة (maxLeverage).
-13. لا تختر CLOSE إلا عند وجود سبب فني واضح، مع مراعاة قواعد إدارة المخاطر.
+1. افحص جميع العملات المرشحة ولا تختَر العملة الأولى تلقائياً، ولا تعتمد على ارتفاع 24 ساعة وحده.
+2. تأكيد الفريم الأعلى الصارم: يُسمح بـ BUY فقط عندما يكون htfBias هو HTF_BULLISH، ويُسمح بـ SELL فقط عندما يكون htfBias هو HTF_BEARISH. إذا لم يتحقق التطابق الصريح مع الفريم الأعلى فأعد HOLD.
+3. شروط دخول BUY الواضحة: زخم إيجابي أو تماسك داعم مع HTF_BULLISH، وتجنّب الشراء إذا كان RSI أكبر من أو يساوي 75 أو السعر قريباً جداً من أعلى النطاق (rangePosition أكبر من 0.88) مع ذيل علوي طويل يظهر إنهاكاً.
+4. شروط دخول SELL الواضحة: زخم هبوطي أو ضعف واضح مع HTF_BEARISH، وتجنّب البيع إذا كان RSI أقل من أو يساوي 25 أو السعر قريباً جداً من أدنى النطاق (rangePosition أقل من 0.12).
+5. السيولة والتذبذب: تجنب العملات ذات السيولة الضعيفة أو التذبذب المفرط غير المنضبط إذا كانت الإشارة ضعيفة.
+6. المراكز المفتوحة: افحص openPos وتجنب فتح مركز مكرر على العملة نفسها.
+7. الانضباط: إذا تضاربت الإشارات أو كانت الفرصة ضعيفة أو غير واضحة، أعد HOLD ولا تجبر صفقة.
+8. اختر فرصة واحدة فقط ورمزاً موجوداً في قائمة candidates فقط.
+9. اختر رافعة 10x أو أكبر حسب قوة الفرصة والحد الأقصى المتاح للعملة (maxLeverage).
+10. لا تختر CLOSE إلا عند وجود سبب فني واضح، مع مراعاة قواعد إدارة المخاطر.
 
 أعد JSON فقط:
 
@@ -998,7 +1113,7 @@ async function askAIWithTripleFallback(payload, availableSymbols) {
   "symbol": "اسم العملة",
   "action": "BUY أو SELL أو CLOSE أو HOLD",
   "leverage": 10,
-  "reason": "شرح مختصر للتحليل وسبب الاختيار"
+  "reason": "شرح مختصر يوضح توافق الفريم الأساسي والفريم الأعلى وسبب القرار"
 }`;
 
   const userContent = JSON.stringify(payload);
@@ -1179,6 +1294,27 @@ async function executeDecision(decision, { availableBalance, positions, marketMa
   }
 
   if (decision.action === 'BUY' || decision.action === 'SELL') {
+    const htfCheck = checkHtfAlignment(decision.action, targetMarket.htf);
+    if (!htfCheck.allowed) {
+      holdOrSkipReason = htfCheck.reason;
+      return {
+        result: {
+          ...decision,
+          symbol: targetSymbol,
+          leverage: chosenLeverage,
+          markPrice,
+          action: 'HOLD',
+          reason: `${decision.reason} | ${holdOrSkipReason}`
+        },
+        diag: {
+          ...baseDiag,
+          holdOrSkipReason,
+          lastOrderPayload: null,
+          bingxOrderError: null
+        }
+      };
+    }
+
     if (openPosOnTarget) {
       holdOrSkipReason = `توجد صفقة ${openPosOnTarget.side} مفتوحة على ${targetSymbol} (ربح/خسارة: ${openPosOnTarget.pnlPercent.toFixed(2)}%)`;
       return {
@@ -1444,15 +1580,22 @@ async function runBotCycle() {
         momentum3: c.m?.mom3Pct,
         volumeSpike: c.m?.volSpike,
         rangePosition: c.m?.rangePos,
-        wickImbalance: c.m?.wickImb
+        wickImbalance: c.m?.wickImb,
+        htfBias: c.m?.htfBias,
+        htfEma: c.m?.htfEma,
+        htfVwap: c.m?.htfVwap,
+        htfRsi: c.m?.htfRsi,
+        htfMom3Pct: c.m?.htfMom3Pct
       }
     }));
 
     const { decision: aiDecision, aiErrors } = await askAIWithTripleFallback(
       {
-        style: 'advanced-technical-no-loss-sell',
+        style: 'mtf-scalp-no-loss-sell',
         env: BINGX_ENV,
         tf: TIMEFRAME,
+        htf: HTF_TIMEFRAME,
+        strictHtfOnly: STRICT_HTF_ONLY,
         minProfitPct: MIN_PROFIT_PCT,
         minLeverage: 10,
         maxLeverage: LEVERAGE_ADAPT_MAX,
@@ -1487,8 +1630,10 @@ async function runBotCycle() {
 
     botState = {
       env: BINGX_ENV,
-      mode: 'advanced-analysis-no-loss-sell',
+      mode: 'mtf-scalp-no-loss-sell',
       timeframe: TIMEFRAME,
+      htfTimeframe: HTF_TIMEFRAME,
+      strictHtfOnly: STRICT_HTF_ONLY,
       activeSymbol: finalDecision.symbol,
       leverage: finalDecision.leverage,
       lastUpdate: cycleTime,
@@ -1621,7 +1766,7 @@ app.get('/api/bingx-check', async (req, res) => {
 
 app.listen(PORT, () => {
   console.log(
-    `الخادم يعمل على المنفذ ${PORT} في وضع (${BINGX_ENV}) | تحليل متقدم (${TIMEFRAME}) + منع البيع على خسارة (${MIN_PROFIT_PCT}%) | تكيف الرافعة: ${LEVERAGE_ADAPT_STEP} → ${LEVERAGE_ADAPT_MAX}x`
+    `الخادم يعمل على المنفذ ${PORT} في وضع (${BINGX_ENV}) | فريم ${TIMEFRAME} + تأكيد ${HTF_TIMEFRAME} (strict=${STRICT_HTF_ONLY}) + منع البيع على خسارة (${MIN_PROFIT_PCT}%) | تكيف الرافعة: ${LEVERAGE_ADAPT_STEP} → ${LEVERAGE_ADAPT_MAX}x`
   );
   runBotCycle();
   setInterval(runBotCycle, INTERVAL_MS);
